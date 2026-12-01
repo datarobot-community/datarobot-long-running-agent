@@ -1,0 +1,8 @@
+name: agent-infra
+description: >-
+  Optional DataRobot extras for the agent app workload (a memory space, an API token
+  credential). The deploy itself stays `dr workload up` with the committed .datarobot.yaml.
+runtime:
+  name: python
+  options:
+    toolchain: uv

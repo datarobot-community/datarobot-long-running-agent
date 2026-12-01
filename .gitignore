@@ -1,0 +1,17 @@
+node_modules/
+.venv/
+__pycache__/
+frontend/dist/
+.wapi/
+.env*
+!.env.example
+.datarobot/workload/
+*.log
+infra/Pulumi.*.yaml
+.coverage
+coverage.xml
+htmlcov/
+.datarobot/cli/state.yaml
+.cache/
+.tensile/
+.opencode/

@@ -1,0 +1,72 @@
+# Rename `my-agent` (workload and artifact) before your first deploy. `task deploy` writes
+# `useCaseId` and the infra outputs block below from the Pulumi stack (docs/concepts/resources.md).
+# The first `dr workload up` creates the workload and writes its `workloadId` to this file:
+# commit it, since later deploys read it to find the workload. Without it, `up` creates a new one.
+name: my-agent
+importance: low # low | moderate | high | critical
+artifact:
+  name: my-agent
+  # To serve A2A and have DataRobot register the agent card, list a2a in PLUGINS in .env, set
+  # `type: agent` and uncomment `a2aEnabled` below. Needs the ENABLE_WORKLOAD_API_AGENT flag, and
+  # an existing workload can't change type: see docs/guides/deployment.md#optional-publish-an-agent-card.
+  type: service
+  spec:
+    # a2aEnabled: true
+    containerGroups:
+      - name: default
+        containers:
+          - name: main
+            environmentVars:
+              - source: api-key
+              # LLM_MODEL, LLM_WORKLOAD_ID and PLUGINS come from .env, in the infra outputs block below,
+              # so the workload runs what local runs use. A plugin's own settings (MCP_SERVERS, ...) go
+              # here as entries like the ones below (plugins/<name>/README.md).
+              # Literals spell out `source: string`: the server stores it, and dr 0.15.0 counts an
+              # entry without it as a change, so a repeat `dr workload up` is never up to date.
+              # OTLP export to DataRobot (WORKLOAD_ID is set by the platform). Message
+              # content capture (OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT) stays off.
+              - source: string
+                name: OTEL_METRICS_ENABLED
+                value: "true"
+              - source: string
+                name: OTEL_TRACES_ENABLED
+                value: "true"
+              # The app's logs (INFO and up) as OTLP logs too; stdout logging stays.
+              - source: string
+                name: OTEL_LOGS_ENABLED
+                value: "true"
+              # Mem0 long-term memory (plugins/mem0/README.md): list mem0 in PLUGINS in .env. `task deploy`
+              # then creates its memory space and writes MEM0_SPACE_ID below.
+              # Pulumi stack outputs with env-var names (MEMORY_SPACE_ID, ...), written by `task deploy`.
+              # Each run rewrites the lines between the markers, so declare these names nowhere else.
+              # >>> infra outputs: written by `task infra:env` from `pulumi stack output`. Don't edit by hand.
+              # <<< infra outputs
+            imageBuildConfig:
+              dockerfile:
+                source: provided
+            livenessProbe:
+              failureThreshold: 3
+              initialDelaySeconds: 30
+              path: /health
+              periodSeconds: 20
+              port: 8080
+              scheme: HTTP
+              timeoutSeconds: 5
+            port: 8080
+            primary: true
+            readinessProbe:
+              failureThreshold: 6
+              initialDelaySeconds: 5
+              path: /health
+              periodSeconds: 10
+              port: 8080
+              scheme: HTTP
+              timeoutSeconds: 5
+runtime:
+  containerGroups:
+    - containers:
+        - name: main
+          resourceAllocation:
+            cpu: 1
+            memory: 1GB
+      replicaCount: 1

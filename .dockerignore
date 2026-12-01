@@ -1,0 +1,11 @@
+**/node_modules
+**/.venv
+**/__pycache__
+frontend/dist
+.git
+.wapi
+*.log
+**/.env*
+.datarobot/
+**/.tensile
+**/.opencode

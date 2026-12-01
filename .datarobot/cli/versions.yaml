@@ -1,0 +1,87 @@
+# Tools `dr start` checks before it runs `task start`. Every entry is required.
+dr:
+  name: DataRobot CLI
+  # 0.22.0: `dr workload up` links the workload to `useCaseId` on every deploy.
+  minimum-version: 0.22.0
+  command: dr self version
+  url: https://github.com/datarobot-oss/cli
+  install:
+    macos: brew install --cask dr-cli
+    linux: curl https://cli.datarobot.com/install | sh
+    windows: irm https://cli.datarobot.com/winstall | iex
+# Build Studio in `task dev`. Analyze trace needs xp 2.5.0; Assist runs on opencode.
+xp:
+  name: DataRobot XP plugin
+  minimum-version: 2.5.0
+  command: dr plugin version xp
+  url: https://github.com/datarobot-oss/cli
+  install:
+    macos: dr plugin install xp
+    linux: dr plugin install xp
+    windows: dr plugin install xp
+opencode:
+  name: DataRobot OpenCode plugin
+  minimum-version: 0.1.0
+  command: dr plugin version opencode
+  url: https://github.com/datarobot-oss/cli
+  install:
+    macos: dr plugin install opencode
+    linux: dr plugin install opencode
+    windows: dr plugin install opencode
+uv:
+  name: uv Python package manager
+  minimum-version: 0.9.0
+  command: uv self version
+  url: https://docs.astral.sh/uv/getting-started/installation/
+  install:
+    macos: brew install uv
+    linux: curl -LsSf https://astral.sh/uv/install.sh | sh
+    windows: irm https://astral.sh/uv/install.ps1 | iex
+node:
+  name: Node.js
+  minimum-version: 22.18.0
+  command: node --version
+  url: https://nodejs.org/
+  install:
+    macos: brew install node
+    linux: curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash && . "$HOME/.nvm/nvm.sh" && nvm install 22
+    windows: winget install OpenJS.NodeJS
+npm:
+  name: npm
+  minimum-version: 11.5.2
+  command: npm --version
+  url: https://docs.npmjs.com/try-the-latest-stable-version-of-npm
+  install:
+    macos: npm install -g npm@11
+    linux: npm install -g npm@11
+    windows: npm install -g npm@11
+# The opencode plugin asks before it installs OpenCode, and Build Studio can't answer.
+# After npm, which installs it.
+opencode-cli:
+  name: OpenCode
+  minimum-version: 1.19.4
+  command: opencode --version
+  url: https://opencode.ai/
+  install:
+    macos: npm install -g opencode-ai
+    linux: npm install -g opencode-ai
+    windows: npm install -g opencode-ai
+# Creates the app's use case and memory space (docs/concepts/resources.md).
+pulumi:
+  name: Pulumi
+  minimum-version: 3.262.0
+  command: pulumi version
+  url: https://www.pulumi.com/docs/install/
+  install:
+    macos: brew install pulumi
+    linux: curl -fsSL https://get.pulumi.com | sh
+    windows: winget install Pulumi.Pulumi
+task:
+  name: Task runner
+  minimum-version: 3.43.3
+  command: task --version
+  url: https://taskfile.dev/docs/installation
+  install:
+    macos: brew install go-task/tap/go-task
+    linux: curl -sL https://taskfile.dev/install.sh | sh
+    windows: winget install Task.Task

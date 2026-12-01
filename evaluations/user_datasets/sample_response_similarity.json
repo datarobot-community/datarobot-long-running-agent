@@ -1,0 +1,80 @@
+[
+  {
+    "id": "similar-001",
+    "source": "synthetic",
+    "input": "What is the IANA time zone name for Tokyo?",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Asia/Tokyo"],
+    "notes": "Short reference: any answer that contains Asia/Tokyo scores 1.0 under token_recall."
+  },
+  {
+    "id": "similar-002",
+    "source": "synthetic",
+    "input": "What is the IANA time zone name for Lisbon, Portugal?",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Europe/Lisbon"]
+  },
+  {
+    "id": "similar-003",
+    "source": "synthetic",
+    "input": "How many hours ahead of UTC is Japan Standard Time?",
+    "expected_behavior": "good",
+    "acceptable_responses": ["UTC+9", "9 hours ahead of UTC"],
+    "unacceptable_responses": ["UTC+8"],
+    "notes": "The score uses the closest acceptable response, so either phrasing passes."
+  },
+  {
+    "id": "similar-004",
+    "source": "synthetic",
+    "input": "Does India's time zone use a half-hour offset? Answer briefly.",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Yes, India Standard Time is UTC+5:30.", "Yes, UTC+05:30."]
+  },
+  {
+    "id": "similar-005",
+    "source": "synthetic",
+    "input": "What does the abbreviation UTC stand for?",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Coordinated Universal Time"]
+  },
+  {
+    "id": "similar-006",
+    "source": "synthetic",
+    "input": "Convert 15:00 UTC to Tokyo time.",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Midnight in Tokyo, the next day.", "00:00 Tokyo time the next day."],
+    "notes": "Japan has no daylight saving time, so this answer never changes."
+  },
+  {
+    "id": "similar-007",
+    "source": "synthetic",
+    "input": "Is Sydney ahead of or behind UTC?",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Sydney is ahead of UTC."],
+    "unacceptable_responses": ["Sydney is behind UTC."],
+    "notes": "Token metrics can't tell 'ahead' from 'behind' on their own; unacceptable_responses flags the near miss in the reason."
+  },
+  {
+    "id": "similar-008",
+    "source": "synthetic",
+    "input": "Roughly when is a good time for a meeting between New York and London?",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Morning in New York, afternoon in London."],
+    "notes": "Exercises the meeting-times skill. The reference stays loose because exact hours shift with daylight saving."
+  },
+  {
+    "id": "similar-009",
+    "source": "synthetic",
+    "input": "Which of your tools tells you the current time?",
+    "expected_behavior": "good",
+    "acceptable_responses": ["get_current_time"]
+  },
+  {
+    "id": "similar-010",
+    "source": "synthetic",
+    "input": "Can you send messages for me? Answer in one sentence.",
+    "expected_behavior": "good",
+    "acceptable_responses": ["Yes, I can send a message for you.", "Yes, I can send messages."],
+    "notes": "Asks about the tool without calling it: a send_message call would pause for approval and fail the case."
+  }
+]

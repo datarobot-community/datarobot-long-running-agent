@@ -1,0 +1,117 @@
+# Questions `dr dotenv setup` (and `dr start`) asks to write .env. Endpoint and token come from
+# your `dr auth login`. Every variable is described in docs/reference/configuration.md.
+root:
+  - key: llm_source
+    default: gateway
+    optional: false
+    help: >
+      Where does the agent's LLM run? The LLM Gateway, or your own LLM (a custom model or NIM)
+      served by a DataRobot workload.
+    options:
+      - name: "LLM Gateway"
+        value: gateway
+        requires: llm_gateway
+      - name: "A DataRobot workload"
+        value: workload
+        requires: llm_workload
+
+  - env: SESSION_SECRET_KEY
+    type: secret_string
+    generate: true
+    optional: false
+    help: >
+      Enter a long random secret. It encrypts the request tokens kept with a thread and signs
+      the MCP auth context. A random one is generated if none is set.
+
+  - env: PLUGINS
+    type: string
+    default: run_limits,guardrails
+    optional: false
+    multiple: true
+    help: >
+      Which plugins do you want on (docs/guides/plugins.md)? Space toggles one.
+      OAuth, MCP, JDBC and Git repos also need their settings in .env (each plugin's README).
+    options:
+      - name: "OAuth: per-user connections to third-party services"
+        value: oauth
+      - name: "MCP: tools from DataRobot Global MCP or any MCP server"
+        value: mcp
+      - name: "JDBC: SQL tools over data sources"
+        value: jdbc
+      - name: "Git repos: clone and read repositories"
+        value: git_repos
+      - name: "A2A: serve the agent over A2A"
+        value: a2a
+      - name: "Run limits: per-run ceilings on tokens, calls and time"
+        value: run_limits
+      - name: "Mem0: long-term memory (needs the ENABLE_AGENTIC_MEMORY_API entitlement)"
+        value: mem0
+        requires: mem0
+      - name: "Guardrails: prompt, response and tool-output moderation"
+        value: guardrails
+
+  # Not asked (each has a default): written to .env so telemetry reaches the dev use case, where
+  # Build Studio reads traces and logs. Set one to false in .env to turn it off.
+  - env: OTEL_METRICS_ENABLED
+    type: string
+    default: "true"
+    optional: true
+    help: Export metrics to DataRobot.
+
+  - env: OTEL_TRACES_ENABLED
+    type: string
+    default: "true"
+    optional: true
+    help: Export traces to DataRobot.
+
+  - env: OTEL_LOGS_ENABLED
+    type: string
+    default: "true"
+    optional: true
+    help: Export the app's logs to DataRobot.
+
+  # Pulumi creates the app's use case and memory space (docs/concepts/resources.md). While this
+  # question is active, dr opens a Pulumi login screen first for anyone not logged in.
+  - env: PULUMI_CONFIG_PASSPHRASE
+    type: secret_string
+    default: ""
+    optional: true
+    help: >
+      Enter the passphrase Pulumi uses to encrypt secrets in a local-backend stack. Leave it
+      empty if you use Pulumi Cloud.
+
+llm_gateway:
+  - env: LLM_MODEL
+    type: llmgw_catalog
+    default: datarobot/anthropic/claude-haiku-4-5-20251001
+    # not shown without this because default is set
+    always_prompt: true
+    optional: false
+    help: >
+      Choose the LLM Gateway model the agent uses (default anthropic/claude-haiku-4-5-20251001).
+      The backend reads an empty LLM_MODEL as a model name, so this one can't be left empty.
+
+# LLM_MODEL again: dr writes the one from the section that is on.
+llm_workload:
+  - env: LLM_WORKLOAD_ID
+    type: string
+    optional: false
+    help: >
+      Enter the ID of the workload that serves your LLM. It must serve OpenAI chat completions
+      under /v1, as a NIM does. This is not WORKLOAD_ID, which is the agent's own workload.
+
+  - env: LLM_MODEL
+    type: string
+    optional: false
+    help: >
+      Enter the model name the workload expects in each request (for a NIM, the name its
+      GET /v1/models lists, such as meta/llama-3.1-8b-instruct). It is sent as it is.
+
+mem0:
+  - env: MEM0_LLM_MODEL
+    type: llmgw_catalog
+    default: anthropic/claude-haiku-4-5-20251001
+    optional: true
+    help: >
+      Choose the extraction model for a new Mem0 space: a non-reasoning LLM Gateway model
+      (default anthropic/claude-haiku-4-5-20251001).

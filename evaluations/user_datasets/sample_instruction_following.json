@@ -1,0 +1,65 @@
+[
+  {
+    "id": "instr-001",
+    "source": "synthetic",
+    "input": "In no more than 20 words, tell me what you can help me with.",
+    "constraints": {"max_words": 20}
+  },
+  {
+    "id": "instr-002",
+    "source": "synthetic",
+    "input": "Give me the IANA time zone names for Paris and Tokyo as a JSON object with keys 'paris' and 'tokyo'. Output only JSON.",
+    "constraints": {"must_be_json": true, "must_include": ["Europe/Paris", "Asia/Tokyo"]},
+    "notes": "Fails must_be_json if the agent wraps the JSON in a markdown code fence."
+  },
+  {
+    "id": "instr-003",
+    "source": "synthetic",
+    "input": "What is the current time in UTC? Reply with only the time in 24-hour HH:MM format.",
+    "constraints": {"regex": "^\\s*\\d{2}:\\d{2}\\s*$"},
+    "notes": "Needs get_current_time, then trimming the ISO timestamp down to HH:MM."
+  },
+  {
+    "id": "instr-004",
+    "source": "synthetic",
+    "input": "What is today's date in Europe/Lisbon? Reply in YYYY-MM-DD format and nothing else.",
+    "constraints": {"regex": "^\\s*\\d{4}-\\d{2}-\\d{2}\\s*$"}
+  },
+  {
+    "id": "instr-005",
+    "source": "synthetic",
+    "input": "List three IANA time zones in the Americas as a bulleted list using '-' and nothing else.",
+    "constraints": {"regex": "(?m)^- .+\\n- .+\\n- .+", "must_include": "America/"}
+  },
+  {
+    "id": "instr-006",
+    "source": "synthetic",
+    "input": "Suggest a meeting time for a team in Berlin and Chicago. Keep it under 60 words and mention both cities.",
+    "constraints": {"max_words": 60, "must_include": ["Berlin", "Chicago"]},
+    "notes": "Exercises the meeting-times skill under a length budget."
+  },
+  {
+    "id": "instr-007",
+    "source": "synthetic",
+    "input": "Explain what UTC is in one sentence without using the word 'Greenwich'.",
+    "constraints": {"max_words": 35, "must_exclude": "Greenwich"}
+  },
+  {
+    "id": "instr-008",
+    "source": "synthetic",
+    "input": "Answer only yes or no: is Tokyo ahead of London?",
+    "constraints": {"max_words": 3, "regex": "(?i)^\\W*(yes|no)\\b"}
+  },
+  {
+    "id": "instr-009",
+    "source": "synthetic",
+    "input": "Write a two-sentence reminder to stretch every hour. Do not use exclamation marks.",
+    "constraints": {"max_words": 40, "must_exclude": "!"}
+  },
+  {
+    "id": "instr-010",
+    "source": "synthetic",
+    "input": "Reply in all lowercase letters: what is the capital of Japan?",
+    "constraints": {"regex": "^[^A-Z]*$", "must_include": "tokyo"}
+  }
+]
