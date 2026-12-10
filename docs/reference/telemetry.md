@@ -99,7 +99,7 @@ Counters are exported with DELTA temporality, as DataRobot's intake requires.
 | `agent.run.parked.duration` | histogram, s | `reason` | Time from the pause to the resume. Buckets from 1 s to 7 days |
 | `agent.runs.stopped` | counter | `reason`, `limit` | Runs a plugin ended early with a normal reply. `run_limits` records `reason=run_limit` |
 | `agent.persistence.duration` | histogram, s | `op` | Memory Service time: `run_start`, `thread_save`, `checkpoint_sync`, `checkpoint_append` |
-| `agent.retries` | counter | `component`, `reason` | Retried calls. `component`: `memory`, `llm` or `mem0`; `reason`: status code, error kind or `ttft` |
+| `agent.retries` | counter | `component`, `reason` | Retried calls. `component`: `memory`, `llm`, `mem0` or `http` (plugin clients and platform OAuth); `reason`: status code, error kind or `ttft` |
 | `gen_ai.client.token.usage` | histogram | `gen_ai.token.type`, model and provider | Tokens per model call (GenAI semconv) |
 | `gen_ai.client.operation.duration` | histogram, s | model, provider, `error.type` | Model call duration (GenAI semconv) |
 
@@ -147,7 +147,7 @@ run's config, not from agent middleware. So any graph the runner serves gets the
   `error.type=CancelledError`.
 
 `invoke_agent` attributes: `gen_ai.operation.name`, `gen_ai.agent.name`,
-`gen_ai.conversation.id` (the public thread id), `gen_ai.provider.name`,
+`gen_ai.conversation.id` and `datarobot.session_id` (both the public thread id), `gen_ai.provider.name`,
 `datarobot.llm_gateway` (true when the agent's model is called through the LLM Gateway, false for
 `LLM_WORKLOAD_ID` or `LLM_BASE_URL`; also on `chat` spans), `error.type`, and for runs that pause
 and resume:
@@ -157,6 +157,15 @@ and resume:
 | `agent.run.parked` | a segment that ends paused | The interrupt reasons it waits on |
 | `agent.run.resumed` | a segment that resumes a paused thread | `true` |
 | `agent.run.parked_seconds` | the same | Time since the pause |
+
+DataRobot's trace table reads `gen_ai.prompt`, `gen_ai.completion`, `gen_ai.tool.name` and
+`datarobot.session_id`, the attributes dragent (datarobot-genai) sends. `invoke_agent` carries
+`gen_ai.prompt` (the run's last user message) and `gen_ai.completion` (the run's streamed text)
+only with content capture on. `execute_tool` spans carry `gen_ai.agent.name` too, so DataRobot
+counts each tool call for its agent. In the local E2E stage, spans go to a collector in the test
+process (`DATAROBOT_OTEL_ENDPOINT`), sent as each ends (`DATAROBOT_OTEL_SPAN_PROCESSOR=simple`), and
+every test checks these attributes on its runs (`tests/e2e/otel.py`). The deployment stage reads a
+run's trace back from DataRobot (`test_a_run_is_traced` in `tests/e2e/test_agent.py`).
 
 ## Runs that pause and resume
 

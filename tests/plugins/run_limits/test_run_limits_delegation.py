@@ -9,7 +9,7 @@ from langchain.agents import create_agent
 
 from backend.extensions import hookimpl
 from backend.graph import build_model
-from plugins.run_limits import Limits, RunLimitsPlugin
+from plugins.run_limits import RunLimitsPlugin
 from tests.fakes.gateway import ok, tool_call, tool_calls
 from tests.fakes.runner_rig import run
 from tests.plugins.run_limits.test_run_limits_run import counters, services
@@ -66,7 +66,7 @@ class Delegator:
 
 
 async def test_a_subagent_that_delegates_is_stopped(rig, caplog):
-    s = rig.services((RunLimitsPlugin(Limits()), Delegator()))
+    s = rig.services((RunLimitsPlugin(), Delegator()))
     outer = tool_call("task", {"description": "Find the time", "subagent_type": "delegator"}, "call_task")
     rig.gateway.script(outer, tool_call("task", INNER, "call_inner"), ok("never"), ok("I'll do it myself"))
     result = await run(s, "t1", "What time is it?")

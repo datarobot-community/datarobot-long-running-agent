@@ -1,10 +1,11 @@
 """End-to-end check of the Global MCP plugin against a running app and the stub MCP server.
 
     MOCK_SESSION_SECRET_KEY=$SECRET uv run uvicorn tests.plugins.mcp.mock_server:app --port 8767 2>&1 | tee stub.log
-    MCP_SERVERS=stub=http://localhost:8767/mcp SESSION_SECRET_KEY=$SECRET MCP_FORWARD_PROVIDERS=probe \\
-        CREDENTIAL_HEADER_PROVIDERS=probe LOG_LEVEL=DEBUG uv run uvicorn backend.main:app --port 8765 2>&1 | tee app.log
+    PLUGINS=mcp SESSION_SECRET_KEY=$SECRET LOG_LEVEL=DEBUG uv run uvicorn backend.main:app --port 8765 2>&1 | tee app.log
     uv run python -m tests.plugins.mcp.smoke http://localhost:8765 --mock http://localhost:8767 \\
         --grep app.log stub.log
+
+with the stub and the probe provider in ``workflow.yaml`` (plugins/mcp/README.md, "Local check").
 
 Checks: discovery (a ``tools/list`` with the app token's fingerprint); a ``catalog_query_datastore``
 turn whose result has the stub's rows and whose MCP requests carried the app token as Bearer, an
@@ -13,7 +14,7 @@ auth context signed for the caller's ``x-datarobot-user-id``, and the opted-in p
 looks for every secret (the DR token, each issued auth context, the probe token,
 SESSION_SECRET_KEY) in the given files, this script's output and the threads' history.
 
-``--live`` points at real Global MCP (``MCP_SERVERS=global``) and only runs the query turns:
+``--live`` points at real Global MCP (a server named ``global`` with no url) and only runs the query turns:
 ``--datastore <id>`` (a connection the caller has a credential for) and/or ``--nocred-datastore
 <id>`` (one they have none for). A real model may not
 call the tool: each turn is retried once with a blunter prompt.

@@ -31,6 +31,7 @@ from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from langchain_mcp_adapters.sessions import StreamableHttpConnection, create_session
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 
+from core.proxies import RetryTransportFactory, transports
 from mcp.types import PaginatedRequestParams
 
 logger = logging.getLogger(__name__)
@@ -70,25 +71,25 @@ class CallerHeaders:
         return await handler(request.override(headers=await self.source(context)))
 
 
-def _retrying(retry: Callable[[Any], Any]) -> Callable[..., httpx.AsyncClient]:
-    """An adapters ``httpx_client_factory`` whose clients retry transient errors (``retry`` is
-    ``context.retry_transport``). For listing only: a repeated tool call could do the work twice."""
+def _retrying(
+    retry_transport: RetryTransportFactory, *, connect_only: bool = False
+) -> Callable[..., httpx.AsyncClient]:
+    """An adapters ``httpx_client_factory`` whose clients retry transient errors, or only connect errors
+    with ``connect_only``: tool calls, since a repeated call could do the work twice."""
 
     def factory(headers: dict[str, str] | None = None, timeout: Any = None, auth: Any = None) -> httpx.AsyncClient:
-        transport = retry(httpx.AsyncHTTPTransport())
-        return httpx.AsyncClient(
-            headers=headers, timeout=timeout, auth=auth, transport=transport, follow_redirects=True
-        )
+        routes = transports(retry_transport, connect_only=connect_only)
+        return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, follow_redirects=True, **routes)
 
     return factory
 
 
 async def _list_tools(
-    server: McpServer, headers: dict[str, str], retry: Callable[[Any], Any] | None = None
+    server: McpServer, headers: dict[str, str], retry_transport: RetryTransportFactory | None = None
 ) -> list[Any]:
     connection = _connection(server, headers)
-    if retry is not None:
-        connection["httpx_client_factory"] = _retrying(retry)
+    if retry_transport is not None:
+        connection["httpx_client_factory"] = _retrying(retry_transport)
     async with create_session(connection) as session:
         await session.initialize()
         tools, cursor = [], None
@@ -108,7 +109,7 @@ async def discover(
     timeout: float = 10.0,
     description_suffix: str = "",
     reraise: tuple[type[BaseException], ...] = (),
-    retry: Callable[[Any], Any] | None = None,
+    retry_transport: RetryTransportFactory | None = None,
 ) -> list[BaseTool]:
     """One run's tools: every server listed with the run's headers (``sources[name](ctx)``, the
     same source its calls use). The headers come first, outside ``timeout``: an XAA exchange has
@@ -116,7 +117,8 @@ async def discover(
     is never lost to the listing's. The listing gets ``timeout`` seconds for all servers together.
     A server that fails (or the whole listing timing out) is logged by exception type and skipped;
     a tool name already taken by an earlier server is skipped with a warning. Each tool's
-    ``metadata["mcp_server"]`` names its server. ``retry`` wraps the listing's transport."""
+    ``metadata["mcp_server"]`` names its server. ``retry_transport`` wraps the listing's transport, and the tool
+    calls' in connect-only mode."""
     found: dict[str, BaseTool] = {}
 
     async def headers(server: McpServer) -> dict[str, str] | None:
@@ -132,7 +134,7 @@ async def discover(
         if sent is None:
             return []
         try:
-            return await _list_tools(server, sent, retry)
+            return await _list_tools(server, sent, retry_transport)
         except Exception as exc:  # noqa: BLE001 - an unreachable server must not fail the run
             logger.warning("MCP server %s: listing failed (%s); its tools are unavailable", server.name, _kind(exc))
             return []
@@ -146,6 +148,9 @@ async def discover(
         return []
     for server, tools in zip(servers, listed, strict=True):
         interceptor = CallerHeaders(sources[server.name])
+        connection = _connection(server)
+        if retry_transport is not None:
+            connection["httpx_client_factory"] = _retrying(retry_transport, connect_only=True)
         for mcp_tool in tools:
             if mcp_tool.name in found:
                 logger.warning("MCP tool %s from %s skipped: the name is taken", mcp_tool.name, server.name)
@@ -153,7 +158,7 @@ async def discover(
             tool = convert_mcp_tool_to_langchain_tool(
                 None,
                 mcp_tool,
-                connection=_connection(server),
+                connection=connection,
                 tool_interceptors=[interceptor],
                 server_name=server.name,
             )

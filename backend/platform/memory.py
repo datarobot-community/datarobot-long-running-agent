@@ -286,7 +286,7 @@ class MemoryContext:
             ),
         )
         self.client = DRMemoryServiceClient(
-            endpoint=settings.datarobot_endpoint, api_token=settings.datarobot_api_token, http_client=self._http
+            endpoint=settings.enclave_endpoint, api_token=settings.datarobot_api_token, http_client=self._http
         )
         self._space: DRMemorySpace | None = None
 

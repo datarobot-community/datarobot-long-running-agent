@@ -44,8 +44,11 @@ htmlcov
 infra/
 .github/
 .cursor/
+.agents/
 .harness/
 docs/
+scripts/
+tests/
 Pulumi.*.yaml
 .pre-commit-config.yaml
 .hadolint.yaml

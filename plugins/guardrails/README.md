@@ -1,8 +1,8 @@
 # Guardrails plugin
 
 Moderates prompts, responses and, optionally, tool results with [DataRobot moderations](https://docs.datarobot.com/en/docs/api/code-first-tools/moderations-library/index.html)
-(`datarobot-moderations[agui]` 11.3.x, `datarobot_dome.api.ModerationPipeline`), configured by a
-`moderation_config.yaml`.
+(`datarobot-moderations[agui]` 11.5.x, `datarobot_dome.api.ModerationPipeline`), configured by the
+`guardrails` section of `workflow.yaml`.
 
 All three stages are agent middleware, so a graph gets them when it takes `parts.middleware`:
 the template's deep agent, or [`create_agent`](../../docs/guides/customizing.md#with-create_agent).
@@ -13,21 +13,35 @@ middleware. It has no browser part.
 
 ## Configuration
 
-Set these environment variables to configure the plugin.
+The guards are the `guardrails` section of `workflow.yaml`. Both blocks use the
+moderations library's `moderation_config.yaml` schema, inline. Without the section,
+nothing is moderated and startup logs a warning. Env can replace a block whole, as JSON:
+`GUARDRAILS_MODERATION`, `GUARDRAILS_TOOL_MODERATION`.
 
-| Env var | Default | Purpose |
+```yaml
+guardrails:
+  moderation:
+    timeout_sec: 10
+    timeout_action: block
+    guards: []
+  tool_moderation:
+    timeout_sec: 10
+    guards: []
+```
+
+| Key | Default | Purpose |
 |---|---|---|
-| `MODERATION_CONFIG` | `plugins/guardrails/moderation_config.yaml` | Path of a `moderation_config.yaml` in the moderations schema |
-| `MODERATION_TOOL_CONFIG` | Empty (no tool stage) | Path of a second `moderation_config.yaml` whose `stage: prompt` guards run on every tool result (see [Tool stage](#tool-stage)) |
+| `moderation` | None (no prompt or response stage) | Prompt and response guards |
+| `tool_moderation` | None (no tool stage) | Its `stage: prompt` guards run on every tool result (see [Tool stage](#tool-stage)) |
 
-The config sets `timeout_sec`, `timeout_action` and `guards[]`, each with `stage: prompt` or
-`stage: response`. `timeout_action` says what happens when a stage gets no verdict: `block` or
-`score` (see [Unavailable](#unavailable)). The tool config has its own. Every target's guards
-apply. `model_dir` is the config file's folder.
+Each block sets `timeout_sec`, `timeout_action` and `guards[]`, each guard with `stage: prompt`
+or `stage: response`. `timeout_action` says what happens when a stage gets no verdict: `block`
+or `score` (see [Unavailable](#unavailable)). Every target's guards apply. `model_dir` (NeMo
+guards) is the working directory.
 
-### The shipped config
+### The shipped guards
 
-`moderation_config.yaml` has two `token_count` guards that need no judge LLM and no extra
+`workflow.yaml` has two `token_count` guards that need no judge LLM and no extra
 install. Prompts over 4,000 tokens are blocked ("Your message is too long ..."). Answers over
 8,000 tokens are only reported, so answers stream live. To block long answers and still stream,
 in checked 500-character batches (see [Response stage](#response-stage)):
@@ -52,11 +66,11 @@ LLM-judge guards need the `llm-eval` extra, plus `datarobot-sdk` for `llm_type: 
 `datarobot`:
 
 ```bash
-uv add --optional guardrails 'datarobot-moderations[agui,llm-eval,datarobot-sdk]>=11.3.8,<11.4'
+uv add --optional guardrails 'datarobot-moderations[agui,llm-eval,datarobot-sdk]>=11.5.3,<11.6'
 ```
 
 ```yaml
-# Add to your moderation_config.yaml
+# Add to guardrails.moderation.guards
   - name: Task Adherence
     type: ootb
     ootb_type: task_adherence          # or agent_goal_accuracy (is_agentic: true; report only)
@@ -124,7 +138,7 @@ Runs once per run, in `before_agent`, on every user message the request added th
 evaluated yet.
 
 - "Added by the request" means after the newest model reply. User messages a model already
-  answered are history, so turning on `MODERATION_CONFIG` for a thread with history neither
+  answered are history, so turning on guardrails for a thread with history neither
   evaluates nor rewrites its old messages, and an old message can't block a new run.
 - Each evaluated message is marked, so it is checked once.
 - A client-supplied assistant message carries no model metadata, so it can't hide the prompts
@@ -163,7 +177,7 @@ saved history and a reload all hold the moderated text.
 
 ### Tool stage
 
-Runs only when `MODERATION_TOOL_CONFIG` is set, in `wrap_tool_call`, on each tool result before
+Runs only when `guardrails.tool_moderation` is set, in `wrap_tool_call`, on each tool result before
 the model sees it (v7 POL-1). Tool *calls* already go through approval gates (`INTERRUPT_ON`);
 this checks what tools return.
 
@@ -189,8 +203,9 @@ this checks what tools return.
   concurrently. A `token_count` guard (tiktoken) took about 2 ms for a result of 50 to 2,000
   words and 4 ms at 20,000 words. Five parallel results took 11 ms together. An LLM-judge
   guard adds one judge call per tool result, which costs far more than the token count.
-- The pipeline is built at startup like the main one, with a second credential check
-  (`GET /account/info/`). Nothing is built when `MODERATION_TOOL_CONFIG` is unset.
+- The pipeline is built at startup like the main one, with a credential check
+  (`GET /account/info/`) when its guards need DataRobot. Nothing is built without
+  `guardrails.tool_moderation`.
 
 ### Reporting and telemetry
 
@@ -229,10 +244,10 @@ The plugin forces the library's `timeout_action` to `score`, so a guard timeout 
 into a block. An unavailable stage is retried twice, 1 and then 2 seconds apart. If it is still
 unavailable, the config's `timeout_action` decides:
 
-- `block` (the shipped config): an unchecked prompt ends the run, is withheld as a blocked
+- `block`: an unchecked prompt ends the run, is withheld as a blocked
   one is, and the reply says moderation was unavailable. An unchecked answer is replaced with
   a message saying so. An unchecked tool result is withheld.
-- `score` (the library's default): the run goes ahead.
+- `score` (the library's default, and `workflow.yaml`'s): the run goes ahead.
 
 Every case marks the message `response_metadata["guardrails"]["action"] = "unavailable"`, so a
 caller can tell it from a policy block. A real block at the prompt stage wins over an
@@ -245,9 +260,10 @@ The plugin checks its setup when the app starts.
 
 - The pipeline is built once, at startup, with `DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN`.
   Judge calls use the service token, not the user's.
-- The library checks them with a synchronous `GET {DATAROBOT_ENDPOINT}/account/info/` (10-second
-  timeout). With no network or a bad token, startup waits up to 10 seconds and then fails, as for
-  a bad config.
+- When a configured guard needs DataRobot, the library checks the credentials with a synchronous
+  `GET {DATAROBOT_ENDPOINT}/account/info/` (10-second timeout). With no network or a bad token,
+  startup waits up to 10 seconds and then fails, as for a bad config. Local-only guards, including
+  the shipped token-count config, skip this check.
 - `token_count` guards need tiktoken's `cl100k_base`. The image holds it, and `task install`
   loads it into `.cache/tiktoken` (`TIKTOKEN_CACHE_DIR`), so no run downloads it. Without it,
   `token_count` guards are unavailable, with a startup warning.
@@ -284,7 +300,7 @@ Keep these limits in mind when you use the plugin.
   tool result on its own.
 - Untrusted content isn't labelled for the model (v7 POL-7, still Partial). Tool output is
   compacted (deepagents moves large results to `/large_tool_results/`) and, with
-  `MODERATION_TOOL_CONFIG` set, gated by the tool stage. The only label is the
+  `guardrails.tool_moderation` set, gated by the tool stage. The only label is the
   `response_metadata["guardrails"]` marker on each checked result, which no model or guard
   reads. In-band delimiters (`<untrusted>...</untrusted>` plus a system-prompt line) were left
   out: they cost tokens on every result, the model can copy the tags into its output, and they

@@ -1,5 +1,5 @@
 """The stock mem0 client (``mem0ai``'s ``AsyncMemoryClient``) against the DataRobot Memory
-Service's mem0-compatible route, ``{DATAROBOT_ENDPOINT}/memory/{space_id}``, plus the
+Service's mem0-compatible route, ``{Settings.enclave_endpoint}/memory/{space_id}``, plus the
 plugin's own memory space and the startup entitlement check (``lacks``).
 
 What the stock client does, and how this module copes (mem0ai 2.2.1, checked live on
@@ -8,7 +8,8 @@ What the stock client does, and how this module copes (mem0ai 2.2.1, checked liv
 - Its constructor validates the key with a *blocking* ``requests.get({host}/v1/ping/)`` and
   refuses to finish without the ``org_id``/``project_id`` it returns. The route exists on
   DataRobot (200, both "default"), so the client is built in a worker thread
-  (``asyncio.to_thread``), once, at startup.
+  (``asyncio.to_thread``) at startup, again over the same httpx client after a transient ping
+  failure (``transient``).
 - It authenticates with ``Authorization: Token <api_key>``; DataRobot accepts that (and
   Bearer). It also sends ``Mem0-User-ID: md5(api_key)``, never the key itself.
 - ``client=`` overwrites the given httpx client's ``base_url`` and headers, so mem0 always
@@ -31,11 +32,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import tempfile
+from collections.abc import Awaitable, Callable
 from typing import Any, override
 
 import httpx
+
+from core.proxies import RetryTransportFactory, transports
+from core.retries import retrying
+
+logger = logging.getLogger(__name__)
 
 MAX_KEY_CHARS = 72  # the Memory Service's deduplication key limit
 SEARCH_CONNECTIONS = 20  # recall, on the response path
@@ -75,11 +83,19 @@ async def resolve_space(
     return space.id, llm_model_name
 
 
-def lacks(endpoint: str, token: str, name: str, *, transport: httpx.BaseTransport | None = None) -> bool:
+def lacks(
+    endpoint: str,
+    token: str,
+    name: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    retry_transport: RetryTransportFactory | None = None,
+) -> bool:
     """Whether DataRobot says the account lacks the entitlement ``name``: ``False`` too when it can't
-    answer (an error, a non-200, an unexpected body). Synchronous, as the startup pre-flight is."""
+    answer (an error, a non-200, an unexpected body) after ``retry_transport`` retried any transient
+    error. Synchronous, as the startup pre-flight is."""
     try:
-        with httpx.Client(transport=transport, timeout=10.0) as http:
+        with httpx.Client(**transports(retry_transport, test_transport=transport, sync=True), timeout=10.0) as http:
             response = http.post(
                 f"{endpoint.rstrip('/')}/entitlements/evaluate/",
                 json={"entitlements": [{"name": name}]},
@@ -133,9 +149,11 @@ async def build_client(
     other_transport: httpx.AsyncBaseTransport,
     timeout: float = 30.0,
     validate: bool = True,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> Any:
-    """An ``AsyncMemoryClient`` for the space, on its own httpx client. ``validate=False``
-    skips the constructor's ping (tests: the ping uses ``requests``, not httpx)."""
+    """An ``AsyncMemoryClient`` for the space, on its own httpx client, closed only once the last ping has
+    failed: a retry reuses it. ``validate=False`` skips the constructor's ping (tests: the ping uses
+    ``requests``, not httpx)."""
     from mem0 import AsyncMemoryClient
 
     cls = AsyncMemoryClient
@@ -147,24 +165,46 @@ async def build_client(
                 self.org_id = self.project_id = "default"  # what DataRobot's ping returns
 
         cls = _Unvalidated
+    host = f"{endpoint.rstrip('/')}/memory/{space_id}"
     http = httpx.AsyncClient(transport=SplitTransport(search_transport, other_transport), timeout=timeout)
+    ping = httpx.URL(f"{host}/v1/ping/")
+
+    @retrying(f"GET {ping.host}{ping.path}", logger, transient, sleep)
+    async def connect() -> Any:
+        return await asyncio.to_thread(cls, api_key=token, host=host, client=http)
+
     try:
-        return await asyncio.to_thread(
-            cls, api_key=token, host=f"{endpoint.rstrip('/')}/memory/{space_id}", client=http
-        )
+        return await connect()
     except BaseException:
         await http.aclose()
         raise
 
 
-def forbidden(exc: Exception) -> bool:
-    """Whether ``exc`` is mem0's error for a 403 on ``build_client``'s ping: on an error status mem0
-    raises it while handling the ``requests.HTTPError``, which is then its context."""
+def _ping_status(exc: Exception) -> int | None:
+    """The status ``build_client``'s ping failed with: on an error status mem0 raises its error while
+    handling the ``requests.HTTPError``, which is then its context."""
     import requests
 
     ping = exc.__context__
     status: int | None = getattr(ping.response, "status_code", None) if isinstance(ping, requests.HTTPError) else None
-    return status == 403
+    return status
+
+
+def forbidden(exc: Exception) -> bool:
+    """Whether ``exc`` is mem0's error for a 403 on ``build_client``'s ping."""
+    return _ping_status(exc) == 403
+
+
+def transient(exc: Exception) -> str | None:
+    """Why ``build_client``'s ping failed transiently, as RetryTransport would retry it (a connection
+    error, a 429 or 502-504), or None. A certificate failure (``SSLError``) is a connection error
+    that is not transient."""
+    import requests
+
+    if isinstance(exc, requests.ConnectionError) and not isinstance(exc, requests.exceptions.SSLError):
+        return type(exc).__name__
+    status = _ping_status(exc)
+    return str(status) if status in (429, 502, 503, 504) else None
 
 
 class Mem0Gateway:
@@ -173,8 +213,22 @@ class Mem0Gateway:
     def __init__(self, client: Any) -> None:
         self.client = client
 
-    async def search(self, query: str, *, user_id: str, agent_id: str, top_k: int) -> list[dict[str, Any]]:
-        result = await self.client.search(query, filters={"user_id": user_id, "agent_id": agent_id}, top_k=top_k)
+    async def search(
+        self,
+        query: str,
+        *,
+        user_id: str,
+        agent_id: str,
+        top_k: int,
+        threshold: float | None = None,
+        rerank: bool = False,
+    ) -> list[dict[str, Any]]:
+        options: dict[str, Any] = {} if threshold is None else {"threshold": threshold}
+        if rerank:
+            options["rerank"] = True
+        result = await self.client.search(
+            query, filters={"user_id": user_id, "agent_id": agent_id}, top_k=top_k, **options
+        )
         hits = result.get("results") if isinstance(result, dict) else result
         return [h for h in hits or [] if isinstance(h, dict)]
 

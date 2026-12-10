@@ -250,7 +250,7 @@ class ReplaySafetyMiddleware(AgentMiddleware):
     ) -> Any:
         try:
             result = await handler(request)
-        except (GraphInterrupt, CredentialUnavailable):
+        except GraphInterrupt, CredentialUnavailable:
             await self._outcome(scope, key, name, {"status": "paused"})
             raise
         except Exception as exc:

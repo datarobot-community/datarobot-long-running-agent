@@ -4,6 +4,10 @@ in-memory OpenTelemetry span and metric capture."""
 from __future__ import annotations
 
 import dataclasses
+import re
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
 
 import pytest
 from opentelemetry import metrics, trace
@@ -20,8 +24,8 @@ from backend.platform import telemetry
 from backend.platform.memory import MemoryContext
 from tests.fakes.memory import ENDPOINT, SPACE_ID, FakeMemoryService
 
-# Shared fixtures that live outside conftest (offline_dome for the guardrails tests).
-pytest_plugins = ["tests.fakes.guardrails"]
+# Shared fixtures that live outside conftest (offline_dome for the guardrails tests, proxy_env).
+pytest_plugins = ["tests.fakes.guardrails", "tests.fakes.proxies"]
 
 # The OTel global providers can be set once per process, so they are installed here, at
 # import, before any test (or create_app) could install another. Only tests install the
@@ -49,11 +53,12 @@ _OTEL_ENV = (
     "DATAROBOT_USE_CASE_ID",
     "DATAROBOT_DEFAULT_USE_CASE",
     "DATAROBOT_OTEL_ENDPOINT",
+    "DATAROBOT_OTEL_SPAN_PROCESSOR",
 )
 
 
 @pytest.fixture(autouse=True, scope="session")
-def _default_profile_without_graph_py():
+def default_profile_without_graph_py():
     """Host and plugin tests build the default profile (agent/'s prompt, tools, skills and
     subagents) through the host's default deep agent (``graph.deep_agent``), not
     ``agent/graph.py``. That file is yours to replace with your own LangGraph graph, and doing
@@ -67,11 +72,31 @@ def _default_profile_without_graph_py():
     graph.get_profile.cache_clear()
 
 
+def _dotenv_names(path: Path = Path(".env")) -> list[str]:
+    """The variable names ``.env`` sets."""
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    return re.findall(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", text, re.MULTILINE)
+
+
+_DOTENV = _dotenv_names()
+
+
 @pytest.fixture(autouse=True)
-def _no_otel_env(monkeypatch):
-    """A developer shell or .env must not switch telemetry on inside tests."""
-    for name in _OTEL_ENV:
-        monkeypatch.delenv(name, raising=False)
+def no_dotenv(request, monkeypatch):
+    """Task loads .env for every command; unit tests run without its variables. tests/e2e keeps
+    them: it talks to a real backend."""
+    if "e2e" not in request.node.path.parts:
+        for name in _DOTENV:
+            monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_otel_env(request, monkeypatch):
+    """A developer shell or .env must not switch telemetry on inside tests. E2E tests keep it: the
+    backends they start (test_restart.py) and their span check read it."""
+    if "e2e" not in request.node.path.parts:
+        for name in _OTEL_ENV:
+            monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -86,9 +111,26 @@ def metric_reader() -> InMemoryMetricReader:
     return METRICS
 
 
-def fake_settings(**overrides) -> Settings:
-    values = {"datarobot_endpoint": ENDPOINT, "datarobot_api_token": "t", "memory_space_id": SPACE_ID}
-    return Settings(**{**values, **overrides})
+def fake_settings(plugins: Iterable[object] = (), **values: Any) -> Settings:
+    """Settings as ``values`` (keys and plain dicts, as in workflow.yaml), with ``plugins``'
+    sections; no file, no env."""
+    from backend.config import settings_model
+    from backend.extensions import config_sections
+
+    base = {"datarobot_endpoint": ENDPOINT, "datarobot_api_token": "t", "memory_space_id": SPACE_ID}
+    return settings_model(config_sections(plugins)).model_validate({**base, **values})
+
+
+def env_settings(plugins: Iterable[object] = (), **values: Any) -> Settings:
+    """Settings read from env as the app reads them (``load_settings``, no file), with the endpoint,
+    token and space of ``fake_settings`` when env doesn't set them."""
+    import os
+    from pathlib import Path
+
+    from backend.extensions import load_settings
+
+    base = {"DATAROBOT_ENDPOINT": ENDPOINT, "DATAROBOT_API_TOKEN": "t", "MEMORY_SPACE_ID": SPACE_ID}
+    return load_settings(plugins, Path("no-workflow.yaml"), {**base, **os.environ}, **values)
 
 
 @pytest.fixture
@@ -107,9 +149,18 @@ async def memory(fake: FakeMemoryService):
 
 
 @pytest.fixture(autouse=True)
-def _bare_profile(monkeypatch):
+def bare_profile(monkeypatch):
     """AGENT_PROFILE=bare: no app tools (deepagents' built-ins stay), for tests that need an
     agent with nothing of the profile's own."""
     from backend import graph
 
     monkeypatch.setitem(graph.PROFILES, "bare", lambda: graph.Profile("You are a concise, helpful assistant."))
+
+
+@pytest.fixture
+def extras_installed(monkeypatch):
+    """Every plugin's extra counts as installed, so tests of the loader's own rules (order, names,
+    settings) run without the plugins' libraries: a ``plugin()`` factory imports none of them."""
+    from backend import extensions
+
+    monkeypatch.setattr(extensions, "_installed", lambda distribution: True)

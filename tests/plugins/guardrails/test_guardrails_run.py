@@ -10,10 +10,10 @@ from ag_ui.core import EventType
 
 from backend.extensions import hookimpl
 from plugins.guardrails import GuardrailsPlugin
+from tests.backend.test_plugin_host import PLUGIN_ENV
 from tests.fakes.gateway import FakeGateway, ok, tool_call, tool_calls
 from tests.fakes.guardrails import Counting, FakeModerator, config, moderator, token_guard
 from tests.fakes.runner_rig import CALLER, Rig, install, run
-from tests.plugins.test_plugin_store import PLUGIN_ENV
 
 PROMPT_BLOCK = "Your message is too long."
 RESPONSE_BLOCK = "The response was withheld."
@@ -21,7 +21,7 @@ RESPONSE_BLOCK = "The response was withheld."
 
 @pytest.fixture
 async def rig(fake, monkeypatch, offline_dome):
-    for name in (*PLUGIN_ENV, "MODERATION_TOOL_CONFIG"):
+    for name in PLUGIN_ENV:
         monkeypatch.delenv(name, raising=False)
     gateway = FakeGateway()
     install(monkeypatch, gateway, fake)
@@ -44,8 +44,13 @@ async def history(services, thread: str = "t1") -> list[dict]:
     return (await services.threads.history(CALLER.scope, thread))["messages"]
 
 
+def with_guardrails(rig: Rig, *plugins: object):
+    """Services with ``plugins``; the guardrails section is a stub, as the moderators are prebuilt."""
+    return rig.services(plugins, guardrails={"moderation": {}})
+
+
 def guarded(rig: Rig, m, *extra: object):
-    return rig.services((*extra, GuardrailsPlugin(moderator=m)))
+    return with_guardrails(rig, *extra, GuardrailsPlugin(moderator=m))
 
 
 async def test_prompt_block_skips_the_model(rig):
@@ -421,12 +426,12 @@ class Fetcher:
 
 
 def tool_guarded(rig: Rig, tool_moderator, m=None):
-    return rig.services((Fetcher(), GuardrailsPlugin(config="", moderator=m, tool_moderator=tool_moderator)))
+    return with_guardrails(rig, Fetcher(), GuardrailsPlugin(moderator=m or False, tool_moderator=tool_moderator))
 
 
 async def test_tool_stage_off_the_model_sees_the_raw_result(rig):
     rig.gateway.script(tool_call("fetch_page", {"url": "https://evil.example"}), ok("Done"))
-    result = await run(rig.services((Fetcher(), GuardrailsPlugin(moderator=FakeModerator()))), "t1", "Read it")
+    result = await run(with_guardrails(rig, Fetcher(), GuardrailsPlugin(moderator=FakeModerator())), "t1", "Read it")
     assert result.finished and PAGE in str(rig.gateway.requests[-1])
 
 
@@ -477,7 +482,7 @@ async def test_tool_stage_runs_inside_a_forked_subagent(rig):
     rig.gateway.script(
         fork, tool_call("fetch_page", {"url": "https://evil.example"}, "c_sub"), ok("Withheld"), ok("Done")
     )
-    services = rig.services((Fetcher(), Forker(), GuardrailsPlugin(config="", tool_moderator=tools)))
+    services = with_guardrails(rig, Fetcher(), Forker(), GuardrailsPlugin(moderator=False, tool_moderator=tools))
     result = await run(services, "t1", "Read it via a fork")
     assert result.finished and last_assistant(result).content == "Done"
     assert PAGE in tools.tools and "Withheld" in tools.tools  # the fork's tool result, then its answer to task
@@ -515,7 +520,7 @@ async def completion(rig, plugin, stream: bool):
     from tests.conftest import fake_settings
     from tests.fakes.runner_rig import FAST
 
-    app = create_app(fake_settings(**FAST, agent_profile="bare"), [plugin])
+    app = create_app(fake_settings([plugin], **FAST, agent_profile="bare", guardrails={"moderation": {}}), [plugin])
     body = {"model": "m", "messages": [{"role": "user", "content": "hi there"}], "stream": stream}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://t.test", headers={"x-user-email": "a@example.com"}

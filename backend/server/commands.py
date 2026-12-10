@@ -1,7 +1,7 @@
 """The slash-command list the chat UI gets in ``window.__APP_CONFIG__.commands``.
 
 Skills come from the profile (``Profile.skill_commands``); the built-ins run in the browser
-(``frontend/src/lib/commands.ts``), and ``SLASH_BUILTINS`` picks which of them are on. A
+(``frontend/src/lib/commands.ts``), and ``slash_builtins`` in workflow.yaml picks which of them are on. A
 built-in wins over a skill of the same name: the browser runs it and never sends it.
 """
 
@@ -25,20 +25,16 @@ BUILTIN_COMMANDS: dict[str, tuple[str, ...]] = {
 }
 
 
-def parse_builtins(value: str) -> str | list[str]:
-    """``SLASH_BUILTINS``: ``"all"``, ``"none"``, or the listed built-ins (unknown names are
-    dropped with a warning)."""
-    value = value.strip().lower()
-    if value in {"", "all"}:
-        return "all"
-    if value == "none":
-        return "none"
-    names = [n.strip() for n in value.split(",") if n.strip()]
-    if unknown := [n for n in names if n not in BUILTIN_COMMANDS]:
+def parse_builtins(value: str | list[str]) -> str | list[str]:
+    """``slash_builtins`` (workflow.yaml): ``"all"``, ``"none"``, or the listed built-ins (unknown
+    names are dropped with a warning)."""
+    if isinstance(value, str):
+        return value
+    if unknown := [n for n in value if n not in BUILTIN_COMMANDS]:
         logger.warning(
-            "SLASH_BUILTINS names unknown built-in commands %s; known: %s", unknown, sorted(BUILTIN_COMMANDS)
+            "slash_builtins names unknown built-in commands %s; known: %s", unknown, sorted(BUILTIN_COMMANDS)
         )
-    return [n for n in dict.fromkeys(names) if n in BUILTIN_COMMANDS]
+    return [n for n in dict.fromkeys(value) if n in BUILTIN_COMMANDS]
 
 
 def _enabled_names(builtins: str | list[str]) -> set[str]:
@@ -46,7 +42,7 @@ def _enabled_names(builtins: str | list[str]) -> set[str]:
     return {name for b in keep for name in (b, *BUILTIN_COMMANDS[b])}
 
 
-def commands_config(skills: Sequence[SkillCommand], builtins_setting: str) -> dict[str, Any]:
+def commands_config(skills: Sequence[SkillCommand], builtins_setting: str | list[str]) -> dict[str, Any]:
     """``{"skills": [{name, description, argumentHint}], "builtins": "all" | "none" | [names]}``.
     A skill shadowed by an enabled built-in is left out, with a warning."""
     builtins = parse_builtins(builtins_setting)

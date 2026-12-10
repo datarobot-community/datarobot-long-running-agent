@@ -12,13 +12,12 @@ from datarobot.application_utils.persistence import (
     DRMemoryVersionConflictError,
 )
 
-from backend.config import Settings
 from backend.platform.checkpointer import MemoryCheckpointStore
 from backend.platform.doc_store import MemoryDocStore
 from backend.platform.memory import PATCH_RETRIES, MemoryContext, ThreadSession, cas_patch, find
 from backend.platform.resilience import RetryTransport
 from backend.platform.threads import MemoryThreadStore
-from tests.conftest import fake_settings
+from tests.conftest import env_settings, fake_settings
 from tests.fakes.memory import SPACE_ID
 
 FAST = {"memory_backoff_base": 0.001, "memory_backoff_max": 0.002}
@@ -121,7 +120,7 @@ async def test_settings_from_env(monkeypatch):
     }
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    memory = MemoryContext(Settings())
+    memory = MemoryContext(env_settings())
     transport = memory._http._transport
     assert isinstance(transport, RetryTransport)
     assert (transport.retries, transport.backoff_base, transport.backoff_max) == (5, 0.5, 4.0)

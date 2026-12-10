@@ -19,8 +19,8 @@ artifact:
             environmentVars:
               - source: api-key
               # LLM_MODEL, LLM_WORKLOAD_ID and PLUGINS come from .env, in the infra outputs block below,
-              # so the workload runs what local runs use. A plugin's own settings (MCP_SERVERS, ...) go
-              # here as entries like the ones below (plugins/<name>/README.md).
+              # so the workload runs what local runs use. Any setting can go here as an entry like the
+              # ones below; its env var overrides workflow.yaml (docs/reference/configuration.md).
               # Literals spell out `source: string`: the server stores it, and dr 0.15.0 counts an
               # entry without it as a change, so a repeat `dr workload up` is never up to date.
               # OTLP export to DataRobot (WORKLOAD_ID is set by the platform). Message
@@ -39,7 +39,7 @@ artifact:
               # then creates its memory space and writes MEM0_SPACE_ID below.
               # Pulumi stack outputs with env-var names (MEMORY_SPACE_ID, ...), written by `task deploy`.
               # Each run rewrites the lines between the markers, so declare these names nowhere else.
-              # >>> infra outputs: written by `task infra:env` from `pulumi stack output`. Don't edit by hand.
+              # >>> infra outputs: written by `pulumi up` (infra/__main__.py). Don't edit by hand.
               # <<< infra outputs
             imageBuildConfig:
               dockerfile:
@@ -62,6 +62,8 @@ artifact:
               port: 8080
               scheme: HTTP
               timeoutSeconds: 5
+            # >>> infra routes (docs/guides/deployment.md#optional-a-public-agent-card)
+            # <<< infra routes
 runtime:
   containerGroups:
     - containers:

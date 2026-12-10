@@ -2,13 +2,13 @@
 
 Mechanics: imports datarobot-dome and langchain, never ``backend.*``.
 
-``Moderator`` wraps one ``datarobot_dome.api.ModerationPipeline``, built once from a
-``moderation_config.yaml`` (the dome schema: ``timeout_sec``, ``guards[]`` with
+``Moderator`` wraps one ``datarobot_dome.api.ModerationPipeline``, built once from a config
+in the dome's ``moderation_config.yaml`` schema (``timeout_sec``, ``guards[]`` with
 ``stage: prompt|response``). ``prompt()`` and ``response()`` return a ``Verdict``: ``pass``,
 ``block`` (with the guard's intervention message), ``replace`` (with the replacement text) or
 ``unavailable`` (no verdict; ``text`` says why). Block wins over replace when several fire.
 ``tool()`` runs a tool result through the ``stage: prompt`` guards of a second config
-(``MODERATION_TOOL_CONFIG``), logged and traced as stage ``tool``.
+(``guardrails.tool_moderation``), logged and traced as stage ``tool``.
 
 Unavailable is its own outcome, never a block or a pass (POL-2). A stage is unavailable when
 its adapter deadline (``timeout_sec + 1`` s) fires, when the dome raises, or when a guard that
@@ -35,15 +35,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import socket
+import time
+import urllib.error
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, TypeVar
+from urllib.parse import urlsplit
 
-import yaml
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from opentelemetry import trace
+
+from core.retries import retrying
 
 if TYPE_CHECKING:
     from datarobot_dome.api import EvaluationResult, ModerationPipeline
@@ -72,23 +76,51 @@ class Verdict:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
-def load_config(path: str | Path) -> ModerationConfig:
+def load_config(raw: dict[str, Any]) -> ModerationConfig:
     from datarobot_dome.schema import ModerationConfig
 
-    return ModerationConfig.model_validate(yaml.safe_load(Path(path).read_text()) or {})
+    return ModerationConfig.model_validate(raw)
 
 
-def build_moderator(path: str | Path, *, endpoint: str, api_token: str) -> Moderator:
-    """The moderator for the config at ``path``. ``ModerationPipeline.from_config`` checks the
-    credentials with a live, synchronous ``GET {endpoint}/account/info/`` (10 s timeout), so a
-    bad config, token or endpoint fails here."""
-    from datarobot_dome.api import ModerationPipeline
+def build_moderator(
+    raw: dict[str, Any],
+    *,
+    endpoint: str,
+    api_token: str,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Moderator:
+    """The moderator for ``raw`` (a parsed ``moderation_config.yaml``). ``ModerationPipeline.from_config``
+    checks the credentials with a live, synchronous ``GET {endpoint}/account/info/`` (10 s
+    timeout) when a guard needs DataRobot; a transient failure of that check is retried first. A bad
+    config always fails here; local-only guards skip the credential check. NeMo guards' ``model_dir``
+    is the working directory (the dome's default)."""
+    from datarobot_dome.api import DataRobotEndpointError, ModerationPipeline
 
-    config = load_config(path)
-    pipeline = ModerationPipeline.from_config(
-        config, model_dir=str(Path(path).resolve().parent), endpoint=endpoint, api_token=api_token
-    )
-    return Moderator(pipeline, config)
+    config = load_config(raw)
+    check = urlsplit(f"{endpoint.rstrip('/')}/account/info/")
+
+    def reason(exc: Exception) -> str | None:  # urllib raises a dropped or reset connection as is
+        return _transient(exc) if isinstance(exc, (DataRobotEndpointError, ConnectionError)) else None
+
+    @retrying(f"GET {check.hostname}{check.path}", logger, reason, sleep)
+    def build() -> ModerationPipeline:
+        return ModerationPipeline.from_config(config, endpoint=endpoint, api_token=api_token)
+
+    return Moderator(build(), config)
+
+
+def _transient(exc: Exception) -> str | None:
+    """Why the dome's startup check failed transiently, as RetryTransport would retry it (a failed DNS
+    lookup, a refused, dropped or reset connection, a 429 or 502-504), or None: the dome raises its error
+    from urllib's, except a connection dropped or reset before the response, which urllib raises as is."""
+    if isinstance(exc, ConnectionError):
+        return type(exc).__name__
+    cause = exc.__cause__
+    if isinstance(cause, urllib.error.HTTPError):
+        return str(cause.code) if cause.code in (429, 502, 503, 504) else None
+    if isinstance(cause, urllib.error.URLError) and isinstance(cause.reason, (ConnectionError, socket.gaierror)):
+        return type(cause.reason).__name__
+    return None
 
 
 def _scalar(value: Any) -> Any:
@@ -163,7 +195,7 @@ class Moderator:
         return await self._evaluate("response", lambda: self.pipeline.evaluate_response_async(text, prompt=prompt))
 
     async def tool(self, text: str, event_attributes: dict[str, str] | None = None) -> Verdict:
-        """A tool result, through this config's ``stage: prompt`` guards (``MODERATION_TOOL_CONFIG``).
+        """A tool result, through this config's ``stage: prompt`` guards (``guardrails.tool_moderation``).
         ``event_attributes`` (the tool's name and call id) go on the ``guardrails.outcome`` event."""
         return await self._evaluate(
             "prompt", lambda: self.pipeline.evaluate_prompt_async(text), label="tool", event_attributes=event_attributes

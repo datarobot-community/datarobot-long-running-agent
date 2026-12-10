@@ -6,7 +6,6 @@ drive the ``credential_required`` interrupt. The chain and the middleware are in
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -22,19 +21,11 @@ Kind = Literal["token", "basic", "fields", "datarobot_credential"]
 EXPIRY_MARGIN = 60.0
 
 
-def cache_seconds() -> float:
-    """``CREDENTIAL_CACHE_SECONDS`` (default 60): how long an in-memory token cache reuses a token
-    after obtaining it, measured on a monotonic clock; 0 turns reuse off. A token within
-    ``EXPIRY_MARGIN`` of its expiry is not reused either. Read by ``RunCredentials``,
-    ``PlatformOAuth`` and ``core.xaa.RunTokens``."""
-    raw = os.getenv("CREDENTIAL_CACHE_SECONDS", "").strip()
-    try:
-        seconds = float(raw) if raw else 60.0
-    except ValueError:
-        raise ValueError(f"CREDENTIAL_CACHE_SECONDS must be a number of seconds, got {raw!r}") from None
-    if seconds < 0:
-        raise ValueError(f"CREDENTIAL_CACHE_SECONDS must not be negative, got {raw!r}")
-    return seconds
+# How long an in-memory token cache reuses a token after obtaining it, on a monotonic clock; 0 turns
+# reuse off. A token within ``EXPIRY_MARGIN`` of its expiry is never reused. The app's value is
+# ``credentials.cache_seconds``; the chain carries it to ``RunCredentials``, ``PlatformOAuth`` and
+# ``core.xaa.RunTokens``.
+DEFAULT_CACHE_SECONDS = 60.0
 
 
 METADATA_KEY = "credential_spec"

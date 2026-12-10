@@ -241,7 +241,8 @@ def build_tracer_provider(settings: Settings):
     provider = TracerProvider(resource=resource(settings))
     for kind, exporter in exporters:
         # Console output is for local runs: print each span as it ends.
-        processor = SimpleSpanProcessor if kind == "console" else BatchSpanProcessor
+        simple = kind == "console" or settings.otel_span_processor == "simple"
+        processor = SimpleSpanProcessor if simple else BatchSpanProcessor
         provider.add_span_processor(processor(exporter))
     return provider
 

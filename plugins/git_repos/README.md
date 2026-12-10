@@ -3,7 +3,8 @@
 Lets the agent clone Git repositories and read them through its file tools. It adds one tool,
 `clone_repo`, and one read-only filesystem route, `/repos/`.
 
-`git_repos` in `PLUGINS` turns it on, and it needs `REPOS_ALLOWED`. It has no browser part.
+`git_repos` in `PLUGINS` turns it on. With no `git_repos` section in `workflow.yaml` it may clone
+`datarobot-oss/datarobot-agent-skills` and `datarobot-oss/cli`. It has no browser part.
 
 | | What it does |
 |---|---|
@@ -12,17 +13,25 @@ Lets the agent clone Git repositories and read them through its file tools. It a
 
 ## Configuration
 
-Set these environment variables to configure the plugin.
+In `workflow.yaml`:
 
-| Env var | Default | Purpose |
-|---|---|---|
-| `REPOS_ALLOWED` | Required | Comma list of `owner/name` globs `clone_repo` may clone, such as `my-org/*` |
-| `REPOS_PROVIDER` / `REPOS_BASE_URL` | `github` / `https://github.com` | The credential (`CredentialSpec("token", provider)`; the `env` resolver reads `GITHUB_ACCESS_TOKEN`) and the Git host. HTTPS only; plain HTTP only to a loopback host |
-| `REPOS_DIR` | `$TMPDIR/agent-repos` | Where clones live (per replica, not durable) |
-| `REPOS_TIMEOUT` / `REPOS_MAX_MB` | `120` / `500` | Seconds per Git call; size limit per repo, checked on the pack while fetching and on the unpacked tree |
+```yaml
+git_repos:
+  allowed: ["my-org/*"]
+```
+
+Each key's env var overrides it; a list in env is JSON or a comma list.
+
+| Key | Env var | Default | Purpose |
+|---|---|---|---|
+| `allowed` | `REPOS_ALLOWED` | `[datarobot-oss/datarobot-agent-skills, datarobot-oss/cli]`; non-empty | `owner/name` globs `clone_repo` may clone |
+| `provider` / `base_url` | `REPOS_PROVIDER` / `REPOS_BASE_URL` | `github` / `https://github.com` | The credential (`CredentialSpec("token", provider)`; the `env` resolver reads `GITHUB_ACCESS_TOKEN`) and the Git host. HTTPS only; plain HTTP only to a loopback host |
+| `dir` | `REPOS_DIR` | `$TMPDIR/agent-repos` | Where clones live (per replica, not durable) |
+| `timeout` / `max_mb` | `REPOS_TIMEOUT` / `REPOS_MAX_MB` | `120` / `500` | Seconds per Git call; size limit per repo, checked on the pack while fetching and on the unpacked tree |
+| `max_file_mb` | `REPOS_MAX_FILE_MB` | `1` | Files larger than this are never fetched and are missing from the clone (release archives, binaries) |
 
 ```bash
-PLUGINS=git_repos REPOS_ALLOWED='my-org/*' GITHUB_ACCESS_TOKEN=... uv run uvicorn backend.main:app --port 8765
+PLUGINS=git_repos GITHUB_ACCESS_TOKEN=... uv run uvicorn backend.main:app --port 8765
 ```
 
 ## How it works
@@ -31,7 +40,7 @@ This section describes what the plugin does on each call.
 
 ### Validation before credentials
 
-`clone_repo` validates the name and ref, and checks them against `REPOS_ALLOWED`, *before* it
+`clone_repo` validates the name and ref, and checks them against `git_repos.allowed`, *before* it
 resolves the credential or touches the network. Owner and name follow GitHub's rules (no `..`,
 extra segments or leading `-`), and refs follow `git check-ref-format`. That is why the tool
 resolves its credential in its body (`runtime.context.credential(...)`) instead of declaring it
@@ -54,6 +63,9 @@ before a refused repo is refused.
 the `env` resolver reads `GITHUB_ACCESS_TOKEN` (a personal access token), and `platform_oauth`
 works with no code change.
 
+A caller with no credential clones anonymously, so public repos need no token. If the host then
+refuses (auth or not found), the missing credential is reported, or asked for, as before.
+
 The token reaches Git only through the child process's environment, as a
 `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` entry
 `http.<REPOS_BASE_URL>/.extraHeader=Authorization: Basic ...`, scoped to that host. It is never in
@@ -74,7 +86,7 @@ reaches the model), redacted (the token, its base64 and percent-encoded forms, a
 process group.
 
 > **Shared identity.** With `GITHUB_ACCESS_TOKEN`, one token serves every caller: any user of
-> the app can clone whatever that token can read and `REPOS_ALLOWED` admits. The per-caller
+> the app can clone whatever that token can read and `git_repos.allowed` admits. The per-caller
 > `/repos/` scoping keeps their copies apart, but doesn't change what they can clone. That is
 > fine for a single-user deployment. For more users, use `platform_oauth` (per-user tokens).
 > Callers with no identity header all share `DEFAULT_USER`'s scope and clones.

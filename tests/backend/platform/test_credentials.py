@@ -181,16 +181,14 @@ def test_parse_mapping():
 # ── EnvCredentials ──
 
 
-async def test_env_default_name_and_mapping(caplog):
+async def test_env_default_name(caplog):
     caplog.set_level(logging.DEBUG)
-    environ = {"GITHUB_ACCESS_TOKEN": "gh-s3cret", "GH_TOKEN": "mapped-s3cret", "MY_API_ACCESS_TOKEN": "x"}
+    environ = {"GITHUB_ACCESS_TOKEN": "gh-s3cret", "MY_API_ACCESS_TOKEN": "x"}
     credential = await EnvCredentials(environ=environ).resolve(GITHUB, Ctx())
     assert credential is not None and (credential.token, credential.source) == ("gh-s3cret", "env")
-    mapped = await EnvCredentials({"github": "GH_TOKEN"}, environ).resolve(GITHUB, Ctx())
-    assert mapped is not None and mapped.token == "mapped-s3cret"
     my_api = await EnvCredentials(environ=environ).resolve(CredentialSpec("token", "my-api"), Ctx())
     assert my_api is not None and my_api.token == "x"
-    for shown in (repr(credential), str(credential), repr(mapped), caplog.text):
+    for shown in (repr(credential), str(credential), caplog.text):
         assert "s3cret" not in shown
     assert repr(credential) == "Credential(source='env', fields=['access_token'])"
 
@@ -202,7 +200,7 @@ async def test_env_dr_injected_basic_credential():
     credential = await EnvCredentials(environ=environ).resolve(spec, Ctx())
     assert credential is not None and dict(credential.values) == {"user": "svc", "password": "pw-s3cret"}
     fields = CredentialSpec("datarobot_credential", "sf", fields=("apiToken",))
-    sf = await EnvCredentials({"sf.apiToken": "SF_KEY"}, {"SF_KEY": "k"}).resolve(fields, Ctx())
+    sf = await EnvCredentials(environ={"SF_APITOKEN": "k"}).resolve(fields, Ctx())
     assert sf is not None and sf.values == {"apiToken": "k"}
 
 
@@ -375,18 +373,14 @@ async def test_run_cache_off_resolves_every_time():
     assert (await ctx.token("github"), await ctx.token("github")) == ("tok-1", "tok-2")
 
 
-def test_cache_seconds_setting(monkeypatch):
-    from core.credentials import cache_seconds
+def test_cache_seconds_setting():
+    from tests.conftest import fake_settings
 
-    monkeypatch.delenv("CREDENTIAL_CACHE_SECONDS", raising=False)
-    assert cache_seconds() == 60
-    monkeypatch.setenv("CREDENTIAL_CACHE_SECONDS", "0")
-    assert cache_seconds() == 0
-    assert RunCredentials().max_age == 0
-    for bad in ("-1", "soon"):
-        monkeypatch.setenv("CREDENTIAL_CACHE_SECONDS", bad)
-        with pytest.raises(ValueError, match="CREDENTIAL_CACHE_SECONDS"):
-            cache_seconds()
+    assert fake_settings().credentials.cache_seconds == 60
+    chain = build_default_chain(cache_seconds=0)
+    assert chain.max_age == 0 and RunCredentials(chain).max_age == 0
+    with pytest.raises(ValueError, match="cache_seconds"):
+        fake_settings(credentials={"cache_seconds": -1})
 
 
 async def test_run_context_repr_shows_no_secret():
@@ -442,9 +436,11 @@ def test_oauth_endpoint_points_platform_oauth_elsewhere(monkeypatch):
     AsyncOAuth only; unset, AsyncOAuth uses DATAROBOT_ENDPOINT."""
     import backend.server.factory
     from backend.platform.credentials import defaults
+    from backend.platform.resilience import RetryTransport
     from tests.conftest import fake_settings
 
     made: list[str] = []
+    bound: list[dict] = []
 
     def factory(ids, endpoint, token):
         made.append(endpoint)
@@ -452,10 +448,14 @@ def test_oauth_endpoint_points_platform_oauth_elsewhere(monkeypatch):
 
     real = defaults.build_default_chain
     monkeypatch.setattr(
-        backend.server.factory, "build_default_chain", lambda *a, **k: real(*a, **k, oauth_factory=factory)
+        backend.server.factory,
+        "build_default_chain",
+        lambda *a, oauth_factory, **k: bound.append(oauth_factory.keywords) or real(*a, **k, oauth_factory=factory),
     )
-    backend.server.factory.build_services(
-        fake_settings(oauth_providers="github=prov-gh", oauth_endpoint="http://mock:8766/api/v2")
-    )
-    backend.server.factory.build_services(fake_settings(oauth_providers="github=prov-gh"))
+    oauth = {"providers": {"github": {"id": "prov-gh"}}}
+    backend.server.factory.build_services(fake_settings(oauth_endpoint="http://mock:8766/api/v2", oauth=oauth))
+    backend.server.factory.build_services(fake_settings(oauth=oauth))
     assert made == ["http://mock:8766/api/v2", fake_settings().datarobot_endpoint]
+    assert [(k["retry_transport"].func, *k["retry_transport"].keywords) for k in bound] == [
+        (RetryTransport, "on_retry")
+    ] * 2

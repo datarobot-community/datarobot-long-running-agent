@@ -7,9 +7,9 @@ Sends a prompt over the prompt guard's token limit (``--numbers``, default 2500 
 numbers: about 6,500 cl100k tokens in about 11 KB) and checks
 that the run finishes (RUN_FINISHED, no RUN_ERROR) with the guard's block message as an
 ordinary assistant message, that the stored thread history ends with it, and that the stored
-user message is the placeholder, not the prompt. The block message
-is read from ``--config`` (default: the shipped moderation_config.yaml), so pass the same file
-the server uses. ``--normal`` also sends a short prompt and checks the reply is not the block
+user message is the placeholder, not the prompt. The block message is read from
+``guardrails.moderation`` in ``--config`` (default: ``workflow.yaml``), so pass the
+workflow.yaml the server uses. ``--normal`` also sends a short prompt and checks the reply is not the block
 message (that turn calls the LLM Gateway).
 """
 
@@ -25,11 +25,11 @@ import yaml
 from tests.e2e.agui import run_input, stream_run
 
 BLOCKED_PROMPT = "[Message withheld by a guardrail.]"  # plugins.guardrails.moderation
-DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "plugins" / "guardrails" / "moderation_config.yaml"
+REPO = Path(__file__).resolve().parents[3]
 
 
 def prompt_block_message(config: Path) -> str:
-    raw = yaml.safe_load(config.read_text())
+    raw = yaml.safe_load(config.read_text())["guardrails"]["moderation"]
     guards = raw.get("guards") or [g for t in raw.get("targets") or [] for g in t.get("guards") or []]
     for guard in guards:
         intervention = guard.get("intervention") or {}
@@ -58,7 +58,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("base_url")
     parser.add_argument("--token")
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--config", type=Path, default=REPO / "workflow.yaml")
     parser.add_argument("--numbers", type=int, default=2500, help="How many numbers the long prompt holds")
     parser.add_argument("--normal", action="store_true", help="Also check a short prompt passes (calls the LLM)")
     parser.add_argument("--keep", action="store_true", help="Don't delete the threads at the end")

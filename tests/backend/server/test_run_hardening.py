@@ -7,10 +7,13 @@ import logging
 
 import httpx
 import pytest
+from langchain_core.tools import tool
 
+import backend.graph
 from backend.graph import build_model
+from backend.loader import Profile
 from backend.platform.resilience import ResilientChatOpenAI
-from tests.conftest import fake_settings
+from tests.conftest import env_settings, fake_settings
 from tests.fakes.gateway import (
     FakeGateway,
     ok,
@@ -20,6 +23,7 @@ from tests.fakes.gateway import (
     status,
     tool_call,
 )
+from tests.fakes.genai import custom_graph
 from tests.fakes.runner_rig import CALLER, FAST, Rig, install, run
 
 SAVE_FAILED = "Failed to save chat history"
@@ -99,6 +103,23 @@ async def test_gateway_failing_every_attempt_ends_bounded(rig, failure, caplog):
     assert result.elapsed < bound + 2.0
 
 
+async def test_a_custom_graphs_own_recursion_limit_applies(rig, monkeypatch):
+    """A graph's bound config wins over the adapter's default limit: model, tools, model is three steps."""
+
+    @tool
+    def now() -> str:
+        """The current time."""
+        return "noon"
+
+    def factory(parts):
+        return custom_graph(parts.model, parts.tools, parts.checkpointer).with_config({"recursion_limit": 2})
+
+    monkeypatch.setitem(backend.graph.PROFILES, "limited", lambda: Profile("You help.", [now], graph_factory=factory))
+    rig.gateway.script(tool_call("now", {}, "call_1"), ok("Noon."))
+    result = await run(rig.services(agent_profile="limited"), "t1", "What time is it?")
+    assert result.failed and "Recursion limit of 2" in str(result.events[-1]), result.events[-1]
+
+
 def test_build_model_takes_the_settings(monkeypatch):
     monkeypatch.setenv("LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S", "999")
     for key, value in {
@@ -109,7 +130,7 @@ def test_build_model_takes_the_settings(monkeypatch):
         "LLM_TTFT_RETRIES": "3",
     }.items():
         monkeypatch.setenv(key, value)
-    s = fake_settings()
+    s = env_settings()
     assert (s.llm_timeout, s.llm_max_retries, s.llm_ttft_timeout, s.llm_ttft_retries) == (42.0, 4, 9.0, 3)
     model = build_model(s)
     assert isinstance(model, ResilientChatOpenAI)

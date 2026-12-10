@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import sys
+import tomllib
 import types
 from pathlib import Path
 
@@ -15,19 +16,7 @@ from backend import extensions
 from backend.config import Settings
 from backend.extensions import PluginLoadError, available_plugins, create_plugin_manager, hookimpl, load_plugins
 from backend.server.factory import create_app
-from tests.conftest import fake_settings
-
-
-@pytest.fixture(autouse=True)
-def _settings(monkeypatch):
-    """The settings the plugins that need one fail without, so any of them loads."""
-    for name, value in {
-        "MCP_SERVERS": "global",
-        "OAUTH_PROVIDERS": "github=gh",
-        "JDBC_SOURCES": "sources.yaml",
-        "REPOS_ALLOWED": "acme/*",
-    }.items():
-        monkeypatch.setenv(name, value)
+from tests.conftest import env_settings, fake_settings
 
 
 def _probe(monkeypatch, name: str, plugin: object | None = None, **attrs) -> types.ModuleType:
@@ -55,7 +44,7 @@ class Recorder:
 # ── order ──
 
 
-def test_plugins_load_in_the_order_listed():
+def test_plugins_load_in_the_order_listed(extras_installed):
     plugins = load_plugins(["mcp", "oauth", "guardrails"])
     assert [type(p).__name__ for p in plugins] == ["MCPPlugin", "OAuthPlugin", "GuardrailsPlugin"]
 
@@ -69,7 +58,7 @@ def test_hooks_run_in_plugins_order(monkeypatch):
     assert calls == ["probe_b", "probe_a"]
 
 
-def test_every_plugin_package_has_a_factory():
+def test_every_plugin_package_has_a_factory(extras_installed):
     """Every plugins/<name>/ builds its plugin with plugin(); a package may stay out of the
     default and load only when PLUGINS names it."""
     for name in available_plugins():
@@ -83,7 +72,7 @@ def test_every_plugin_package_has_a_factory():
 @pytest.mark.parametrize(
     ("names", "after"), [(["guardrails", "mem0"], "mem0"), (["oauth", "guardrails", "mcp", "jdbc"], "mcp, jdbc")]
 )
-def test_guardrails_must_be_last(names, after):
+def test_guardrails_must_be_last(names, after, extras_installed):
     with pytest.raises(PluginLoadError) as e:
         load_plugins(names)
     assert e.value.problems == [
@@ -113,7 +102,7 @@ def test_settings_read_plugins(monkeypatch, raw, expected):
         monkeypatch.delenv("PLUGINS", raising=False)
     else:
         monkeypatch.setenv("PLUGINS", raw)
-    assert fake_settings().plugins == expected
+    assert env_settings().plugins == expected
 
 
 def test_empty_plugins_loads_none(monkeypatch):
@@ -139,7 +128,7 @@ def test_bad_name_fails_before_any_import(monkeypatch, name):
         load_plugins([name])
 
 
-def test_duplicate_is_named():
+def test_duplicate_is_named(extras_installed):
     with pytest.raises(PluginLoadError) as e:
         load_plugins(["mcp", "oauth", "mcp"])
     assert e.value.problems == [
@@ -171,7 +160,7 @@ def test_missing_extra_fails_even_when_unconfigured(monkeypatch):
         load_plugins(["oauth", "mem0"])
     assert e.value.problems == [
         "Plugin 'mem0' needs the 'mem0' extra, but mem0ai is not installed. "
-        "Install it (uv sync --all-extras; the image installs every extra) or remove mem0 from PLUGINS."
+        "Run task install with it in PLUGINS (a deployed workload: task deploy), or remove mem0 from PLUGINS."
     ]
 
 
@@ -194,6 +183,12 @@ def test_extra_requirements_come_from_the_project_metadata():
     assert extensions._extra_requirements("jdbc") == ["duckdb", "sqlglot"]
     assert extensions._extra_requirements("guardrails") == ["datarobot-moderations"]
     assert extensions._extra_requirements("oauth") == []  # no extra: nothing to check
+
+
+def test_every_plugin_has_an_extra():
+    """`uv sync --extra <plugin>` for each plugin in PLUGINS (task install, the image) needs one per plugin."""
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text())
+    assert set(pyproject["project"]["optional-dependencies"]) == set(available_plugins())
 
 
 def test_extra_names_are_normalized(monkeypatch):
@@ -226,7 +221,7 @@ def test_missing_module_inside_a_plugin_is_a_missing_dependency(monkeypatch):
         load_plugins(["probe_broken"])
     assert e.value.problems == [
         "Plugin 'probe_broken' imports 'somelib', which is not installed. "
-        "Install it (uv sync --all-extras; the image installs every extra) or remove probe_broken from PLUGINS."
+        "Run task install with it in PLUGINS (a deployed workload: task deploy), or remove probe_broken from PLUGINS."
     ]
 
 
@@ -273,7 +268,7 @@ ALL_PLUGINS = ("oauth", "mcp", "jdbc", "git_repos", "a2a", "run_limits", "mem0",
 
 
 @pytest.mark.parametrize("path", [".env.example", "docs/reference/configuration.md", "docs/guides/plugins.md"])
-def test_documented_plugin_list_matches(path):
+def test_documented_plugin_list_matches(path, extras_installed):
     """The full PLUGINS list in the docs names every plugin, guardrails last, and loads."""
     assert set(ALL_PLUGINS) == set(available_plugins()) and ALL_PLUGINS[-1] == "guardrails"
     assert [extensions.plugin_name(p) for p in load_plugins(ALL_PLUGINS)] == list(ALL_PLUGINS)

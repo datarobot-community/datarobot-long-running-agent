@@ -14,7 +14,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from typing import Any
 
-from ag_ui.core import BaseEvent, Event, EventType, RunAgentInput, RunErrorEvent
+from ag_ui.core import BaseEvent, Event, EventType, RunAgentInput, RunErrorEvent, TextInputContent
 from ag_ui.core import Interrupt as AGUIInterrupt
 from langchain_core.runnables import RunnableConfig
 from pydantic import TypeAdapter
@@ -44,6 +44,17 @@ ENDED_EARLY = {
     "cancelled": ("The run was cancelled.", "RUN_CANCELLED"),
     "error": ("The run failed.", "RUN_ERROR"),
 }
+
+
+def last_user_text(input_data: RunAgentInput) -> str | None:
+    """The text of the run's last user message, or None (a resume carries none)."""
+    for message in reversed(input_data.messages):
+        if message.role == "user":
+            content = message.content
+            if isinstance(content, str):
+                return content or None
+            return " ".join(part.text for part in content if isinstance(part, TextInputContent)) or None
+    return None
 
 
 class AgentRunner:
@@ -98,15 +109,27 @@ class AgentRunner:
         # gen_ai.conversation.id is the public thread id, never the scoped graph id.
         span = tracing.invoke_agent_span(self.agent_name, public_id, self.provider, self.llm_gateway)
         # chat / execute_tool spans for every model and tool call in the graph, under span.
-        genai = tracing.GenAITracingCallbacks(span, self.capture_content, self.llm_gateway)
+        genai = tracing.GenAITracingCallbacks(span, self.capture_content, self.llm_gateway, self.agent_name)
+        completion: list[str] | None = None  # the run's text messages, newline between them
+        completion_message: str | None = None
+        if self.capture_content:
+            completion = []
+            if prompt := last_user_text(input_data):
+                span.set_attribute(tracing.PROMPT, prompt)
         agent = self.adapter.for_run(self.context(caller, public_id), callbacks=[genai])
         events = self._run(caller, agent, input_data, run_input, graph_id, span)
         try:
             with run_scope():
                 async for event in tracing.bind(span, events):
-                    if event.type == EventType.TEXT_MESSAGE_CONTENT and not first_token:
-                        first_token = True
-                        telemetry.run_ttft.record(time.perf_counter() - started)
+                    if event.type == EventType.TEXT_MESSAGE_CONTENT:
+                        if not first_token:
+                            first_token = True
+                            telemetry.run_ttft.record(time.perf_counter() - started)
+                        if completion is not None:
+                            if completion and event.message_id != completion_message:
+                                completion.append("\n")
+                            completion_message = event.message_id
+                            completion.append(event.delta)
                     elif event.type == EventType.RUN_FINISHED:
                         error_type = None
                     elif event.type == EventType.RUN_ERROR:
@@ -120,6 +143,8 @@ class AgentRunner:
             await events.aclose()  # a consumer that stopped early: _run records the cancel
             telemetry.runs_active.add(-1)
             genai.close()
+            if completion:
+                span.set_attribute(tracing.COMPLETION, "".join(completion))
             tracing.finish_invoke_agent(span, error_type)
             elapsed = time.perf_counter() - started
             outcome = "success" if error_type is None else "error"
@@ -136,7 +161,7 @@ class AgentRunner:
             if error_type is None:
                 telemetry.runs_succeeded.add(1)
             else:
-                telemetry.runs_failed.add(1, {"error.type": error_type})
+                telemetry.runs_failed.add(1, {tracing.ERROR_TYPE: error_type})
 
     async def _start(self, caller: Caller, input_data: RunAgentInput, span: Any) -> RunRecord:
         messages = [m.model_dump(mode="json", by_alias=True, exclude_none=True) for m in input_data.messages]

@@ -4,9 +4,11 @@ mechanics are ``sources`` (registry, credential mapping, validation), ``backends
 DuckDB), ``http_backend`` (DataRobot's ``/jdbcDataPreview/`` and ``/jdbcExecution/``),
 ``catalog``, ``impact``, ``tools`` and ``middleware``.
 
-``JDBC_SOURCES`` (JSON, YAML, or the path of a .json/.yaml file) is required. The sources are
-validated at startup (a bad config fails ``create_app``), the read tools are offered, and ``sql_execute`` is offered when at least one source configures ``write``.
-``JDBC_RESULT_MAX_BYTES`` (default 1,000,000) caps the CSV a large ``sql_query`` result is saved
+``jdbc.sources`` in workflow.yaml (``Config``) defaults to ``demo``, an in-process DuckDB seeded
+from ``demo.sql``. The sources are validated at startup (a
+bad config fails ``create_app``), the read tools are offered, and ``sql_execute`` is offered when
+at least one source configures ``write``.
+``jdbc.result_max_bytes`` caps the CSV a large ``sql_query`` result is saved
 as. The datarobot backend calls DataRobot with ``DATAROBOT_API_TOKEN``. Nothing here or in the
 default profile imports the mechanics, ``duckdb`` or ``sqlglot`` until the app starts.
 """
@@ -14,12 +16,14 @@ default profile imports the mechanics, ``duckdb`` or ``sqlglot`` until the app s
 from __future__ import annotations
 
 import logging
-import os
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any
 
-from core.config import parse_mapping
+from pydantic import Field
+
+from core.config import Section, named
 from core.hooks import PluginContext, hookimpl
 
 if TYPE_CHECKING:
@@ -31,61 +35,74 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEMO_SEED = Path(__file__).with_name("demo.sql")
+
+
+class Config(Section):
+    """The ``jdbc`` section of workflow.yaml."""
+
+    # Each source by name, with the keys in the README. ``sources.parse_sources`` checks them when
+    # the plugin starts.
+    sources: Annotated[dict[str, dict[str, Any]], named(None)] = Field(
+        default_factory=lambda: {
+            "demo": {
+                "backend": "duckdb",
+                "url": ":memory:",
+                "seed": str(DEMO_SEED),
+                "description": "Demo customers and orders.",
+            }
+        },
+        min_length=1,
+    )
+    result_max_bytes: int = Field(1_000_000, gt=0)
+
 
 class JdbcPlugin:
     name = "jdbc"
+    config_model = Config
 
     def __init__(
         self,
         *,
-        sources: str | Mapping[str, Any] | None = None,
-        result_max_bytes: int | None = None,
         transport: Any = None,  # tests: an httpx transport for the DataRobot JDBC routes
     ) -> None:
-        self.config = sources if sources is not None else os.getenv("JDBC_SOURCES", "")
-        self.result_max_bytes = result_max_bytes or int(os.getenv("JDBC_RESULT_MAX_BYTES", "1000000"))
         self.transport = transport
         self._toolkit: JdbcToolkit | None = None
 
-    def toolkit(self, context: PluginContext):
-        """The toolkit over the validated sources (built once), or None when unconfigured."""
-        if not self.config:
-            return None
+    def toolkit(self, context: PluginContext) -> JdbcToolkit:
+        """The toolkit over the validated sources (built once)."""
         if self._toolkit is None:
             from .backends import build_backends
-            from .sources import load_config, parse_sources
+            from .sources import parse_sources
             from .tools import JdbcToolkit
 
-            raw, base_dir = load_config(self.config)
             settings = context.settings
-            sources = parse_sources(raw, oauth_providers=parse_mapping(settings.oauth_providers), base_dir=base_dir)
+            sources = parse_sources(settings.jdbc.sources, oauth_providers=settings.oauth.ids)
             backends = build_backends(
                 sources,
                 endpoint=settings.datarobot_endpoint,
                 token=settings.datarobot_api_token,
                 transport=self.transport,
+                retry_transport=context.retry_transport,
             )
-            self._toolkit = JdbcToolkit(sources, backends, result_max_bytes=self.result_max_bytes)
+            self._toolkit = JdbcToolkit(sources, backends, result_max_bytes=settings.jdbc.result_max_bytes)
         return self._toolkit
 
     @hookimpl
     def agent_middleware(self, context: PluginContext) -> list[AgentMiddleware]:
-        if (toolkit := self.toolkit(context)) is None:
-            return []
+        toolkit = self.toolkit(context)
         from .middleware import JdbcMiddleware
 
         return [JdbcMiddleware(toolkit, include_write=bool(toolkit.write_sources))]
 
     @hookimpl
     def app_credential_specs(self, context: PluginContext) -> dict[str, CredentialSpec]:
-        if (toolkit := self.toolkit(context)) is None:
-            return {}
+        toolkit = self.toolkit(context)
         return {f"JDBC source {n!r}": s.spec for n, s in toolkit.sources.items() if s.spec is not None}
 
     @hookimpl
     def app_lifespan(self, context: PluginContext):
-        if (toolkit := self.toolkit(context)) is None:
-            return None
+        toolkit = self.toolkit(context)
 
         @asynccontextmanager
         async def lifespan() -> AsyncGenerator[None]:
@@ -103,7 +120,4 @@ class JdbcPlugin:
 
 def plugin() -> JdbcPlugin:
     """The plugin object ``PLUGINS=jdbc`` loads (``backend.extensions.load_plugins``)."""
-    plugin = JdbcPlugin()
-    if not plugin.config:
-        raise ValueError("jdbc needs JDBC_SOURCES: JSON, YAML, or the path of a .json/.yaml file")
-    return plugin
+    return JdbcPlugin()

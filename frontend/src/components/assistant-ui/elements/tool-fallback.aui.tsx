@@ -7,6 +7,7 @@ import {
   useImperativeHandle,
   useLayoutEffect,
   useRef,
+  useEffect,
   useState,
 } from "react";
 import {
@@ -31,6 +32,7 @@ import {
   type ToolCallMessagePartComponent,
 } from "@assistant-ui/react";
 import { cn } from "@/lib/utils";
+import { useToolProgress } from "@/lib/tool-progress";
 import {
   CollapsibleRoot as Collapsible,
   CollapsibleContent,
@@ -117,11 +119,29 @@ const formatToolDuration = (ms: number) => {
   return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
 };
 
+/** Elapsed time and the latest `tool_progress` text of a running call (lib/tool-progress.ts),
+ * ticking each second; the runtime's own timing when it has one. */
+function useLiveProgress(toolCallId: string | undefined, running: boolean) {
+  const progress = useToolProgress((s) =>
+    toolCallId ? s[toolCallId] : undefined,
+  );
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [running]);
+  const elapsedMs =
+    running && progress ? Math.max(0, now - progress.startedAt) : undefined;
+  return { elapsedMs, text: running ? progress?.text : undefined };
+}
+
 function ToolFallbackDuration({
   className,
+  liveMs,
   ...props
-}: React.ComponentProps<"span">) {
-  const elapsedMs = useToolCallElapsed();
+}: React.ComponentProps<"span"> & { liveMs?: number }) {
+  const elapsedMs = useToolCallElapsed() ?? liveMs;
   if (elapsedMs === undefined) return null;
 
   return (
@@ -140,15 +160,18 @@ function ToolFallbackDuration({
 
 function ToolFallbackTrigger({
   toolName,
+  toolCallId,
   status,
   className,
   ...props
 }: React.ComponentProps<typeof CollapsibleTrigger> & {
   toolName: string;
+  toolCallId?: string;
   status?: ToolCallMessagePartStatus;
 }) {
   const statusType = status?.type ?? "complete";
   const isRunning = statusType === "running";
+  const live = useLiveProgress(toolCallId, isRunning);
   const isCancelled =
     status?.type === "incomplete" && status.reason === "cancelled";
 
@@ -189,7 +212,15 @@ function ToolFallbackTrigger({
       >
         {label}: <b>{toolName}</b>
       </span>
-      <ToolFallbackDuration />
+      <ToolFallbackDuration liveMs={live.elapsedMs} />
+      {live.text && (
+        <span
+          data-slot="tool-fallback-progress"
+          className="aui-tool-fallback-progress text-muted-foreground min-w-0 truncate font-mono text-xs"
+        >
+          {live.text}
+        </span>
+      )}
       <ChevronDownIcon
         data-slot="tool-fallback-trigger-chevron"
         className={cn(
@@ -1192,6 +1223,7 @@ function ToolFallbackApprovalImpl({
 
 const ToolFallbackImpl: ToolCallMessagePartComponent = ({
   toolName,
+  toolCallId,
   argsText,
   result,
   status,
@@ -1243,7 +1275,11 @@ const ToolFallbackImpl: ToolCallMessagePartComponent = ({
 
   return (
     <ToolFallbackRoot open={open} onOpenChange={setOpen}>
-      <ToolFallbackTrigger toolName={toolName} status={status} />
+      <ToolFallbackTrigger
+        toolName={toolName}
+        toolCallId={toolCallId}
+        status={status}
+      />
       <ToolFallbackContent>
         <ToolFallbackError status={status} />
         <ToolFallbackArgs

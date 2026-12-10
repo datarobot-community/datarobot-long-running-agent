@@ -98,7 +98,7 @@ flow_id = _flow_id
 def _created_at(flow: Mapping[str, Any]) -> float:
     try:
         return float(flow.get("created_at", 0))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0.0  # unreadable: as good as expired
 
 
@@ -168,7 +168,7 @@ class OAuthConnections:
         sess = await self.platform.component.get_authorization_url(
             provider_id=self.providers[name], redirect_uri=redirect_uri
         )
-        # TODO(broker g): a broker that returns a code_verifier puts a secret in this doc; seal it then.
+        # TODO: a broker that returns a code_verifier puts a secret in this doc; seal it then.
         flow = {
             "scope": scope,
             "provider": name,

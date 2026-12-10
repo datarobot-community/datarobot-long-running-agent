@@ -26,6 +26,7 @@ from contextvars import ContextVar
 from typing import Any, override
 from uuid import UUID
 
+from datarobot_opentelemetry.semconv.traces import SpanAttributes
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
@@ -38,33 +39,41 @@ from pydantic import ValidationError
 
 from . import telemetry
 
-# --- Semconv names, in one place. A switch to an older revision (gen_ai.system,
-# gen_ai.usage.prompt_tokens/completion_tokens) only touches this block. ---
+# --- Semconv names, in one place, from datarobot-opentelemetry's SpanAttributes where it has
+# them. A switch to an older revision (gen_ai.system, gen_ai.usage.prompt_tokens/completion_tokens)
+# only touches this block. ---
 OP_INVOKE_AGENT = "invoke_agent"
 OP_CHAT = "chat"
 OP_EXECUTE_TOOL = "execute_tool"
 
-OPERATION_NAME = "gen_ai.operation.name"
-AGENT_NAME = "gen_ai.agent.name"
-CONVERSATION_ID = "gen_ai.conversation.id"
-PROVIDER_NAME = "gen_ai.provider.name"
-REQUEST_MODEL = "gen_ai.request.model"
-REQUEST_MAX_TOKENS = "gen_ai.request.max_tokens"
-RESPONSE_MODEL = "gen_ai.response.model"
-RESPONSE_ID = "gen_ai.response.id"
-RESPONSE_FINISH_REASONS = "gen_ai.response.finish_reasons"
-USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
-USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
+OPERATION_NAME = SpanAttributes.GEN_AI_OPERATION_NAME
+AGENT_NAME = SpanAttributes.GEN_AI_AGENT_NAME
+CONVERSATION_ID = SpanAttributes.GEN_AI_CONVERSATION_ID
+# DataRobot groups a chat's traces by this: one session per thread, so it equals CONVERSATION_ID.
+SESSION_ID = SpanAttributes.DATAROBOT_SESSION_ID
+PROVIDER_NAME = SpanAttributes.GEN_AI_PROVIDER_NAME
+REQUEST_MODEL = SpanAttributes.GEN_AI_REQUEST_MODEL
+REQUEST_MAX_TOKENS = SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS
+RESPONSE_MODEL = SpanAttributes.GEN_AI_RESPONSE_MODEL
+RESPONSE_ID = SpanAttributes.GEN_AI_RESPONSE_ID
+RESPONSE_FINISH_REASONS = SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+USAGE_INPUT_TOKENS = SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS
+USAGE_OUTPUT_TOKENS = SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+# Metric attribute, not in SpanAttributes.
 TOKEN_TYPE = "gen_ai.token.type"
-TOOL_NAME = "gen_ai.tool.name"
-TOOL_CALL_ID = "gen_ai.tool.call.id"
-TOOL_TYPE = "gen_ai.tool.type"
-TOOL_CALL_ARGUMENTS = "gen_ai.tool.call.arguments"
-TOOL_CALL_RESULT = "gen_ai.tool.call.result"
-INPUT_MESSAGES = "gen_ai.input.messages"
-OUTPUT_MESSAGES = "gen_ai.output.messages"
-SYSTEM_INSTRUCTIONS = "gen_ai.system_instructions"
-ERROR_TYPE = "error.type"
+TOOL_NAME = SpanAttributes.GEN_AI_TOOL_NAME
+TOOL_CALL_ID = SpanAttributes.GEN_AI_TOOL_CALL_ID
+TOOL_TYPE = SpanAttributes.GEN_AI_TOOL_TYPE
+TOOL_CALL_ARGUMENTS = SpanAttributes.GEN_AI_TOOL_CALL_ARGUMENTS
+TOOL_CALL_RESULT = SpanAttributes.GEN_AI_TOOL_CALL_RESULT
+INPUT_MESSAGES = SpanAttributes.GEN_AI_INPUT_MESSAGES
+OUTPUT_MESSAGES = SpanAttributes.GEN_AI_OUTPUT_MESSAGES
+SYSTEM_INSTRUCTIONS = SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS
+ERROR_TYPE = SpanAttributes.ERROR_TYPE
+# Not semconv: what DataRobot's trace table reads for its Prompt and Completion columns, as
+# datarobot-genai's dragent sends them. Both are content (see capture_content).
+PROMPT = "gen_ai.prompt"
+COMPLETION = "gen_ai.completion"
 # Not semconv: true when the agent's model calls go through the DataRobot LLM Gateway, false for
 # an LLM workload or LLM_BASE_URL.
 LLM_GATEWAY = "datarobot.llm_gateway"
@@ -115,6 +124,7 @@ def invoke_agent_span(agent_name: str, conversation_id: str, provider: str | Non
         OPERATION_NAME: OP_INVOKE_AGENT,
         AGENT_NAME: agent_name,
         CONVERSATION_ID: conversation_id,
+        SESSION_ID: conversation_id,
         LLM_GATEWAY: llm_gateway,
     }
     if provider:
@@ -300,7 +310,7 @@ class _ModelCall:
 class _ToolCall:
     """Span for one tool run."""
 
-    def __init__(self, parent: Span, name: str, call_id: str | None, args: Any, capture: bool) -> None:
+    def __init__(self, parent: Span, name: str, call_id: str | None, args: Any, capture: bool, agent_name: str) -> None:
         self.capture = capture
         self.span = _tracer.start_span(
             f"{OP_EXECUTE_TOOL} {name}",
@@ -311,6 +321,8 @@ class _ToolCall:
                 TOOL_NAME: name,
                 TOOL_CALL_ID: call_id or "",
                 TOOL_TYPE: "function",
+                # DataRobot counts a tool call for an agent only when both names are on one span.
+                AGENT_NAME: agent_name,
             },
         )
         if capture and args is not None:
@@ -398,9 +410,12 @@ class GenAITracingCallbacks(BaseCallbackHandler):
 
     run_inline = True
 
-    def __init__(self, root: Span, capture_content: bool = False, llm_gateway: bool = False) -> None:
+    def __init__(
+        self, root: Span, capture_content: bool = False, llm_gateway: bool = False, agent_name: str = "agent"
+    ) -> None:
         super().__init__()
         self.root = root
+        self.agent_name = agent_name
         self.capture_content = capture_content
         # Every chat model in the graph is taken to be the agent's (build_model), so one flag fits all.
         self.llm_gateway = llm_gateway
@@ -447,7 +462,12 @@ class GenAITracingCallbacks(BaseCallbackHandler):
                 continue
             self._tool_call_ids.add(call_id)
             call = _ToolCall(
-                self._parent_span(parent_run_id), message.name or "unknown", call_id, None, self.capture_content
+                self._parent_span(parent_run_id),
+                message.name or "unknown",
+                call_id,
+                None,
+                self.capture_content,
+                self.agent_name,
             )
             call.finish(message)
 
@@ -511,7 +531,9 @@ class GenAITracingCallbacks(BaseCallbackHandler):
             return
         name = (serialized or {}).get("name") or kwargs.get("name") or "unknown"
         args = inputs if inputs is not None else input_str
-        self._calls[run_id] = _ToolCall(self._parent_span(parent_run_id), name, call_id, args, self.capture_content)
+        self._calls[run_id] = _ToolCall(
+            self._parent_span(parent_run_id), name, call_id, args, self.capture_content, self.agent_name
+        )
 
     @override
     def on_tool_end(self, output, *, run_id, **kwargs: Any) -> None:

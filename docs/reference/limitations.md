@@ -23,8 +23,8 @@ These limitations apply to the base app.
   assumes one active run per thread, as with any checkpointer.
 - deepagents' built-in filesystem lives in graph state (`StateBackend`), so files are stored with
   the checkpoints.
-- Proxies set through environment variables (`HTTPS_PROXY`) bypass the Memory Service retry
-  transport, because httpx mounts them beside it.
+- Model, Memory Service and mem0 memory calls ignore `HTTP(S)_PROXY` and `NO_PROXY`: their clients pass
+  their own transports.
 - Model calls without streaming have no first-token watchdog, only `LLM_STREAM_TIMEOUT` and the SDK
   retries. The AG-UI path always streams.
 - The internals of `AsyncSubAgent` subagents, which run out of process, aren't traced or

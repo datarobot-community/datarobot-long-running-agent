@@ -15,7 +15,7 @@ from backend import graph as graph_module
 from backend.graph import Profile
 from backend.platform import tracing
 from backend.platform.threads import thread_key
-from tests.conftest import fake_settings
+from tests.conftest import env_settings, fake_settings
 from tests.fakes.genai import (
     CALLER,
     INPUT_TOKENS,
@@ -83,6 +83,7 @@ async def test_span_tree(monkeypatch, memory, spans):
     assert root.attributes["gen_ai.agent.name"] == "assistant"
     assert root.attributes["gen_ai.conversation.id"] == thread_id
     assert root.attributes["gen_ai.conversation.id"] != thread_key(CALLER.scope, thread_id)
+    assert root.attributes["datarobot.session_id"] == thread_id
     assert root.attributes["gen_ai.provider.name"] == "anthropic"
     assert root.status.status_code == StatusCode.UNSET
 
@@ -102,6 +103,43 @@ async def test_span_tree(monkeypatch, memory, spans):
     assert t.attributes["gen_ai.tool.name"] == "get_current_time"
     assert t.attributes["gen_ai.tool.call.id"] == "call_t1"
     assert t.attributes["gen_ai.tool.type"] == "function"
+
+
+# What DataRobot's trace view and dragent read; a rename breaks the view with no other test failing.
+RUN_SPAN_KEYS = {
+    "gen_ai.operation.name",
+    "gen_ai.agent.name",
+    "gen_ai.conversation.id",
+    "gen_ai.provider.name",
+    "datarobot.session_id",
+    "datarobot.llm_gateway",
+}
+TOOL_SPAN_KEYS = {
+    "gen_ai.operation.name",
+    "gen_ai.agent.name",
+    "gen_ai.tool.name",
+    "gen_ai.tool.call.id",
+    "gen_ai.tool.type",
+}
+CONTENT_RUN_KEYS = {"gen_ai.prompt", "gen_ai.completion"}
+CONTENT_TOOL_KEYS = {"gen_ai.tool.call.arguments", "gen_ai.tool.call.result"}
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_attribute_contract(monkeypatch, memory, spans, capture):
+    if capture:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
+    thread_id, _ = await run_time(monkeypatch, memory, env_settings() if capture else None)
+    finished = spans.get_finished_spans()
+    (root,) = by_name(finished, "invoke_agent")
+    (t,) = by_name(finished, "execute_tool ")
+    assert set(root.attributes) == RUN_SPAN_KEYS | (CONTENT_RUN_KEYS if capture else set())
+    assert set(t.attributes) == TOOL_SPAN_KEYS | (CONTENT_TOOL_KEYS if capture else set())
+    assert root.attributes["datarobot.session_id"] == thread_id
+    assert t.attributes["gen_ai.agent.name"] == root.attributes["gen_ai.agent.name"]
+    if capture:
+        assert root.attributes["gen_ai.prompt"] == PROMPT
+        assert root.attributes["gen_ai.completion"] == ANSWER
 
 
 @pytest.mark.parametrize(
@@ -130,13 +168,14 @@ async def test_no_content_by_default(monkeypatch, memory, spans):
 
 async def test_content_capture_on(monkeypatch, memory, spans):
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
-    _, events = await run_time(monkeypatch, memory, fake_settings())
+    _, events = await run_time(monkeypatch, memory, env_settings())
     result = next(e.content for e in events if e.type == EventType.TOOL_CALL_RESULT)
     finished = spans.get_finished_spans()
     chats = by_name(finished, "chat ")
     assert PROMPT in chats[0].attributes["gen_ai.input.messages"]
     assert "get_current_time" in chats[0].attributes["gen_ai.output.messages"]
-    assert "concise, helpful assistant" in chats[0].attributes["gen_ai.system_instructions"]
+    prompt = graph_module.get_profile("default").instructions  # agent/prompt.md
+    assert prompt.splitlines()[0] in chats[0].attributes["gen_ai.system_instructions"]
     assert ANSWER in chats[-1].attributes["gen_ai.output.messages"]
     (t,) = by_name(finished, "execute_tool ")
     assert json.loads(t.attributes["gen_ai.tool.call.arguments"]) == {"timezone": TOOL_ARG}
@@ -206,7 +245,7 @@ async def test_tool_error(monkeypatch, memory, spans, metric_reader, order_profi
 async def test_tool_error_recorded_with_capture(monkeypatch, memory, spans, order_profile):
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
     model = ScriptedChatModel(script=[tool_call("lookup_order", {"order_id": "SECRET-42"}, "call_o1"), answer("ok")])
-    runner = make_runner(monkeypatch, memory, fake_settings(), model)
+    runner = make_runner(monkeypatch, memory, env_settings(), model)
     await collect(runner, run_input(str(uuid.uuid4()), "Where is my order?"))
     (t,) = by_name(spans.get_finished_spans(), "execute_tool lookup_order")
     assert [e.name for e in t.events] == ["exception"]
@@ -247,6 +286,8 @@ async def test_hitl_resume(monkeypatch, memory, spans, visibility):
     (root1,) = by_name(run1, "invoke_agent")
     (root2,) = by_name(run2, "invoke_agent")
     assert root1.attributes["gen_ai.conversation.id"] == root2.attributes["gen_ai.conversation.id"] == thread_id
+    # Both traces of one chat share its DataRobot session.
+    assert root1.attributes["datarobot.session_id"] == root2.attributes["datarobot.session_id"] == thread_id
     assert root1.context.trace_id != root2.context.trace_id
     assert root1.status.status_code == root2.status.status_code == StatusCode.UNSET
     (send,) = by_name(run2, "execute_tool send_message")
@@ -304,7 +345,7 @@ async def test_gp_subagent_tool_nests(monkeypatch, memory, spans):
 async def test_subagent_content_capture(monkeypatch, memory, spans):
     # The same handler (and so the same capture flag) sees the subagent's calls.
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
-    runner = make_runner(monkeypatch, memory, fake_settings(), ScriptedChatModel(script=delegate_script()))
+    runner = make_runner(monkeypatch, memory, env_settings(), ScriptedChatModel(script=delegate_script()))
     await collect(runner, run_input(str(uuid.uuid4()), "Delegate a greeting."))
     finished = spans.get_finished_spans()
     (task,) = by_name(finished, "execute_tool task")

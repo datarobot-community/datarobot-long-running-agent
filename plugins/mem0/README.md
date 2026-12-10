@@ -9,17 +9,19 @@ mem0-compatible route (`{DATAROBOT_ENDPOINT}/memory/{space_id}`), with the stock
 
 ## Configuration
 
-Set these environment variables to configure the plugin.
+Settings are the optional `mem0` section of `workflow.yaml`. Each key's env var overrides it.
 
-| Env var | Default | Purpose |
-|---|---|---|
-| `MEM0_SPACE_ID` / `MEM0_SPACE_KEY` | Unset / `<MEMORY_SPACE_ID>-mem0` | Pin the plugin's own memory space by id, or create or adopt one by key (shortened to 72 characters). Not the chat space |
-| `MEM0_LLM_MODEL` | `anthropic/claude-haiku-4-5-20251001` | The extraction model a new space is created with: a non-reasoning LLM Gateway model |
-| `MEM0_AGENT_ID` | `MEMORY_SPACE_ID` | The `agent_id` memories are stored and searched under |
-| `MEM0_TOP_K` / `MEM0_MAX_CHARS` | `5` / `2000` | Memories recalled per turn (`0`: no search), and the cap on the block added to the system message |
-| `MEM0_RECALL_TIMEOUT` / `MEM0_EXTRACT_TIMEOUT` | `1.0` / `30` | Seconds for the search before the first model call, and for a background `add`, retries included |
+| Key | Env var | Default | Purpose |
+|---|---|---|---|
+| `space_id` / `space_key` | `MEM0_SPACE_ID` / `MEM0_SPACE_KEY` | Unset / `<MEMORY_SPACE_ID>-mem0` | Pin the plugin's own memory space by id, or create or adopt one by key (shortened to 72 characters). Not the chat space |
+| `llm_model` | `MEM0_LLM_MODEL` | `anthropic/claude-haiku-4-5-20251001` | The extraction model a new space is created with: a non-reasoning LLM Gateway model |
+| `agent_id` | `MEM0_AGENT_ID` | `MEMORY_SPACE_ID` | The `agent_id` memories are stored and searched under |
+| `top_k` / `max_chars` | `MEM0_TOP_K` / `MEM0_MAX_CHARS` | `5` / `2000` | Memories recalled per turn (`0`: no search), and the cap on the block added to the system message |
+| `threshold` | `MEM0_THRESHOLD` | Unset (the server's default) | Minimum similarity score, 0 to 1, of a recalled memory. Without one, mem0 returns the closest memories however unrelated they are. The log lists each recall's scores (`mem0 recall:`, INFO) |
+| `rerank` | `MEM0_RERANK` | `false` | Re-score the hits with the Memory Service's reranker, which reads the query and each memory together. Scores separate related from unrelated memories better than raw similarity, so a `threshold` holds; the search is slower, so raise `recall_timeout` with it |
+| `recall_timeout` / `extract_timeout` | `MEM0_RECALL_TIMEOUT` / `MEM0_EXTRACT_TIMEOUT` | `1.0` / `30` | Seconds for the search before the first model call, and for a background `add`, retries included |
 
-A malformed or negative `MEM0_*` number fails startup.
+A malformed or negative number fails startup.
 
 With `mem0` in `PLUGINS` in `.env`, `task start` and `task deploy` have Pulumi create the plugin's
 memory space, and `task deploy` writes `PLUGINS` and `MEM0_SPACE_ID` into `.datarobot.yaml` ([Resources](../../docs/concepts/resources.md)).
@@ -56,6 +58,9 @@ at most 1,000 characters) is searched with `filters={user_id, agent_id}`, under
   stored (at most `MEM0_MAX_CHARS`), overwritten each turn.
 - The field is in no input or output schema, so it never reaches AG-UI state, the messages or
   the saved history.
+- The recalled memories also go to the live stream as an AG-UI `CUSTOM` event, `memory_recall`,
+  with `{"messageId", "memories"}`. The UI lists them under the user message. A reloaded thread
+  doesn't show them.
 - A failed or timed-out search is logged, records nothing, and the run goes on without
   memories. A retry of the turn searches again.
 

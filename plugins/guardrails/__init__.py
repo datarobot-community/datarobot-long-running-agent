@@ -1,14 +1,13 @@
-"""Guardrails plugin: datarobot-dome moderation (``datarobot-moderations``) driven by a
-``moderation_config.yaml``, applied as agent middleware. Glue only; the mechanics are
+"""Guardrails plugin: datarobot-dome moderation (``datarobot-moderations``) driven by the
+``guardrails`` section of workflow.yaml, applied as agent middleware. Glue only; the mechanics are
 ``moderation`` (the dome adapter, timeouts, message helpers), ``middleware`` and ``filters``
 (holds the answer back from the stream until the response stage ran).
 
-``MODERATION_CONFIG`` is the path of a ``moderation_config.yaml`` (dome schema); the one next to
-this file is the default. ``MODERATION_TOOL_CONFIG`` (a second ``moderation_config.yaml``; its ``stage: prompt`` guards run on each tool result) adds
-the tool stage. The pipeline is built once, at startup,
-with the app's ``DATAROBOT_ENDPOINT`` and ``DATAROBOT_API_TOKEN`` (the service token, not the
-caller's); the dome checks those with a live GET, so a bad config or credential fails
-``create_app``. Nothing here or in the default profile imports ``datarobot_dome`` or the
+The section's blocks (``Config``) are in the dome's ``moderation_config.yaml`` schema, which the
+dome validates. Each pipeline is built once, at startup, with the app's ``DATAROBOT_ENDPOINT``
+and ``DATAROBOT_API_TOKEN`` (the service token, not the caller's); when a guard needs DataRobot,
+the dome checks those with a live GET and a bad credential fails ``create_app``. A bad config
+always fails startup. Nothing here or in the default profile imports ``datarobot_dome`` or the
 mechanics until the app starts. Async only.
 """
 
@@ -19,9 +18,9 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from core.config import Section
 from core.hooks import EventFilter, PluginContext, hookimpl
 
 if TYPE_CHECKING:
@@ -29,45 +28,43 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG = Path(__file__).with_name("moderation_config.yaml")
+
+class Config(Section):
+    """``guardrails:`` in workflow.yaml. Both blocks are free-form here; the dome validates them."""
+
+    # Prompt and response guards. Absent: no prompt or response stage.
+    moderation: dict[str, Any] | None = None
+    # Its stage: prompt guards run on each tool result. Absent: no tool stage.
+    tool_moderation: dict[str, Any] | None = None
 
 
 class GuardrailsPlugin:
     name = "guardrails"
+    config_model = Config
     # load_plugins fails unless it is last in PLUGINS: its guards must wrap every other plugin's
     # middleware, and mem0 must see its verdict (docs/guides/plugins.md, "Order").
     load_last = True
 
-    def __init__(
-        self,
-        *,
-        config: str | None = None,
-        moderator: Any = None,
-        tool_config: str | None = None,
-        tool_moderator: Any = None,
-    ) -> None:
-        self.config = config if config is not None else os.getenv("MODERATION_CONFIG") or str(DEFAULT_CONFIG)
-        self.tool_config = tool_config if tool_config is not None else os.getenv("MODERATION_TOOL_CONFIG", "")
-        self._built = {"prompt": moderator, "tool": tool_moderator}  # tests: prebuilt (offline) moderators
+    def __init__(self, *, moderator: Any = None, tool_moderator: Any = None) -> None:
+        # Tests: prebuilt (offline) moderators; False turns that stage off.
+        self._built = {"prompt": moderator, "tool": tool_moderator}
 
-    def _get(self, kind: str, path: str, context: PluginContext) -> Any:
-        """A moderator (built once), or None when unconfigured."""
-        if not path and self._built[kind] is None:
-            return None
-        if self._built[kind] is None:
+    def _get(self, kind: str, raw: dict[str, Any] | None, context: PluginContext) -> Any:
+        """A moderator (built once), or None when off."""
+        if self._built[kind] is None and raw is not None:
             from .moderation import build_moderator
 
             settings = context.settings
             self._built[kind] = build_moderator(
-                path, endpoint=settings.datarobot_endpoint, api_token=settings.datarobot_api_token
+                raw, endpoint=settings.datarobot_endpoint, api_token=settings.datarobot_api_token
             )
-        return self._built[kind]
+        return None if self._built[kind] is False else self._built[kind]
 
     def moderator(self, context: PluginContext) -> Any:
-        return self._get("prompt", self.config, context)
+        return self._get("prompt", context.settings.guardrails.moderation, context)
 
     def tool_moderator(self, context: PluginContext) -> Any:
-        return self._get("tool", self.tool_config, context)
+        return self._get("tool", context.settings.guardrails.tool_moderation, context)
 
     @hookimpl
     def run_event_filters(self, context: PluginContext) -> list[EventFilter]:
@@ -92,6 +89,9 @@ class GuardrailsPlugin:
     def app_lifespan(self, context: PluginContext):
         moderator, tools = self.moderator(context), self.tool_moderator(context)
         if moderator is None and tools is None:
+            logger.warning(
+                "Guardrails: on in PLUGINS, but workflow.yaml sets no guardrails section: nothing is moderated"
+            )
             return None
 
         def described(m: Any) -> Any:

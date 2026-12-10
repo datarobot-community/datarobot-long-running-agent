@@ -3,10 +3,14 @@ remote state mapping, and two app instances in process (the twin of tests/plugin
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
+import threading
+import time
 import uuid
+from functools import partial
 from typing import Any
 
 import httpx
@@ -14,12 +18,16 @@ import pytest
 
 from backend.extensions import hookimpl
 from backend.graph import gateway_model
+from backend.platform.credentials import CredentialSpec
 from backend.server.factory import build_services, create_app
 from plugins.a2a import A2APlugin
-from plugins.a2a.client import same_origin
+from plugins.a2a.client import DR_TOKEN, RemoteAgentSpec, agent_specs, credential_specs, same_origin
+from plugins.a2a.config import Agent, Config
 from tests.conftest import fake_settings
 from tests.fakes.a2a import V10, StubA2AServer, get_task, sync_transport
+from tests.fakes.flaky import FailFirst
 from tests.fakes.gateway import FakeGateway, ok, tool_call
+from tests.fakes.proxies import PROXY, proxied_route, proxy_of
 from tests.fakes.runner_rig import FAST, install, run
 
 APPROVAL: dict[str, Any] = {
@@ -49,6 +57,12 @@ class Hosts(httpx.AsyncBaseTransport):
         return await self.transports[request.url.host].handle_async_request(request)
 
 
+def specs(*agents: dict) -> list[RemoteAgentSpec]:
+    """Client specs for ``a2a.agents`` entries (plain dicts with their ``name``)."""
+    blocks = {a["name"]: {k: v for k, v in a.items() if k != "name"} for a in agents}
+    return agent_specs(Config.model_validate({"agents": blocks}).agents.values())
+
+
 def sync_hosts(apps: dict[str, Any]) -> httpx.BaseTransport:
     transports = {host: sync_transport(app) for host, app in apps.items()}
     return httpx.MockTransport(lambda request: transports[request.url.host].handle_request(request))
@@ -63,14 +77,19 @@ def gateway(fake, monkeypatch) -> FakeGateway:
 
 @pytest.fixture
 def services(gateway):
-    """``services(stubs, agents=None, extra=())``: app A with A2A_AGENTS for each stub (by name)."""
+    """``services(stubs, agents=None, extra=(), sections=None)``: app A with ``a2a.agents`` for each
+    stub (by name), plus other workflow.yaml ``sections`` (plain dicts)."""
     built = []
 
-    def make(stubs: dict[str, StubA2AServer], agents: list[dict] | None = None, extra=(), **overrides):
+    def make(
+        stubs: dict[str, StubA2AServer], agents: dict[str, dict] | None = None, extra=(), sections=None, **overrides
+    ):
         apps = {f"{name}.test": stub.app(f"http://{name}.test") for name, stub in stubs.items()}
-        agents = agents or [{"name": name, "url": f"http://{name}.test/a2a"} for name in stubs]
-        plugin = A2APlugin(agents=json.dumps(agents), card_transport=sync_hosts(apps), rpc_transport=Hosts(apps))
-        s: Any = build_services(fake_settings(**{**FAST, "agent_profile": "bare", **overrides}), [plugin, *extra])
+        agents = agents or {name: {"url": f"http://{name}.test/a2a"} for name in stubs}
+        plugin = A2APlugin(card_transport=sync_hosts(apps), rpc_transport=Hosts(apps))
+        plugins = [plugin, *extra]
+        values = {**FAST, "agent_profile": "bare", **overrides, "a2a": {"agents": agents}, **(sections or {})}
+        s: Any = build_services(fake_settings(plugins, **values), plugins)
         s.rpc = plugin.rpc_transport
         built.append(s)
         return s
@@ -359,7 +378,6 @@ async def test_declined_plain_question_cancels_the_remote_task(services, gateway
 async def _cancel_mid_call(s, stub) -> tuple[float, Any]:
     """Start a delegation to a ``stuck`` remote, cancel the run once the remote has the task,
     and return how long the cancel took plus the cancelled run's outcome."""
-    import asyncio
     import time
 
     task = asyncio.ensure_future(run(s, str(uuid.uuid4()), "go"))
@@ -376,8 +394,6 @@ async def _cancel_mid_call(s, stub) -> tuple[float, Any]:
 
 
 async def test_cancelled_run_cancels_the_remote_task(services, gateway, caplog):
-    import asyncio
-
     stub = StubA2AServer(script=[("stuck", "never")])
     s = services({"remote": stub})
     gateway.script(delegate(), ok("Done."))
@@ -390,8 +406,6 @@ async def test_cancelled_run_cancels_the_remote_task(services, gateway, caplog):
 
 
 async def test_unresponsive_remote_does_not_hang_the_cancel(services, gateway, caplog, monkeypatch):
-    import asyncio
-
     from plugins.a2a import client
 
     monkeypatch.setattr(client, "CANCEL_TIMEOUT", 0.3)
@@ -425,6 +439,107 @@ async def test_remote_cancel_outcomes(caplog):
     stub.on_cancel_task = broken
     await remote._cancel_remote("gone", {})
     assert "cancel: error:" in caplog.text
+    await pool.aclose()
+
+
+async def test_a_delegation_retries_a_refused_send_message(services, gateway):
+    """The plugin's Pool gets ``context.retry_transport``."""
+    stub = StubA2AServer(script=[("completed", "pong")])
+    s = services({"remote": stub})
+    refused = FailFirst(s.rpc.transports["remote.test"], when=rpc("SendMessage"), error=httpx.ConnectError)
+    s.rpc.transports["remote.test"] = refused
+    gateway.script(delegate(), ok("Done."))
+    result = await run(s, str(uuid.uuid4()), "ask the remote")
+    assert result.finished and task_result(result) == "pong"
+    assert refused.failed == 1 and len(stub.received) == 1
+
+
+async def test_the_pool_clients_go_through_the_proxy(proxy_env):
+    from backend.platform.resilience import RetryTransport
+    from plugins.a2a.client import Pool
+
+    proxy_env(HTTPS_PROXY=PROXY)
+    pool = Pool(timeout=5, retry_transport=RetryTransport)
+    for client, connect_only in ((pool.client, True), (pool.retrying, False)):
+        route = proxied_route(client)
+        assert proxy_of(route.inner) == b"proxy.test" and route.connect_only is connect_only
+    await pool.aclose()
+
+
+def rpc(method: str):
+    return lambda request: f'"method":"{method}"'.encode() in request.content
+
+
+async def test_the_first_card_and_task_polls_retry_a_503_and_send_message_and_cancel_task_do_not():
+    """The card fetch and GetTask are reads, safe to repeat; a repeated SendMessage could start a second
+    remote task, and CancelTask goes on its client."""
+    from a2a.client.errors import A2AClientError
+
+    from backend.platform.resilience import RetryTransport
+    from plugins.a2a.client import Pool, RemoteAgent, RemoteAgentSpec
+
+    stub = StubA2AServer(script=[("working", "late pong")])
+    hosts = Hosts({"remote.test": stub.app("http://remote.test")})
+    asgi = hosts.transports["remote.test"]
+    pool = Pool(timeout=5, transport=hosts, retry_transport=partial(RetryTransport, backoff_base=0))
+    remote = RemoteAgent(
+        RemoteAgentSpec("remote", "http://remote.test/a2a/.well-known/agent-card.json"), None, pool, poll_interval=0
+    )
+    polls = FailFirst(asgi, when=rpc("GetTask"))
+    hosts.transports["remote.test"] = card = FailFirst(polls, when=lambda r: r.url == remote.spec.card_url)
+    assert (await remote.ask("ping", context_id="c1")).text == "late pong"
+    assert (card.failed, polls.failed) == (1, 1)
+    hosts.transports["remote.test"] = sent = FailFirst(asgi, when=rpc("SendMessage"))
+    with pytest.raises(A2AClientError):
+        await remote.ask("ping", context_id="c1")
+    hosts.transports["remote.test"] = cancel = FailFirst(asgi, when=rpc("CancelTask"))
+    with pytest.raises(A2AClientError):
+        await remote.cancel("t-1")
+    assert (sent.failed, cancel.failed, len(stub.received), stub.canceled) == (1, 1, 1, [])
+    await pool.aclose()
+
+
+class Held(httpx.AsyncBaseTransport):
+    """Holds the first SendMessage until ``release`` is set."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self.inner, self.reached, self.release = inner, asyncio.Event(), asyncio.Event()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if rpc("SendMessage")(request) and not self.reached.is_set():
+            self.reached.set()
+            await self.release.wait()
+        return await self.inner.handle_async_request(request)
+
+
+async def test_a_call_polls_the_remote_it_sent_to_while_another_call_takes_a_new_card():
+    """Later polls follow the new card (``_polling``), but a call already sent keeps polling its own remote."""
+    from plugins.a2a.client import Pool, RemoteAgent
+
+    stub, seen = StubA2AServer(script=[("working", "late pong")]), []
+    other = StubA2AServer(script=[("completed", "pong"), ("working", "moved pong")])
+    card = stub_card(stub)
+    moved = json.loads(json.dumps(card).replace("http://remote.test", "http://moved.test"))
+    (spec,) = specs({"name": "remote", "registry": {"workload_id": "wl-1"}})
+    hosts = Hosts(
+        {
+            "dr.test": registry_app(card, seen),
+            "remote.test": stub.app("http://remote.test"),
+            "moved.test": other.app("http://moved.test"),
+        }
+    )
+    held = hosts.transports["remote.test"] = Held(hosts.transports["remote.test"])
+    pool = Pool(timeout=5, transport=hosts)
+    remote = RemoteAgent(spec, None, pool, registry=dr_registry(soft_ttl=0.0), poll_interval=0)
+    first = asyncio.create_task(remote.ask("ping", context_id="c1"))
+    await asyncio.wait_for(held.reached.wait(), 5)
+    hosts.transports["dr.test"] = httpx.ASGITransport(app=registry_app(moved, seen))
+    assert (await remote.ask("ping", context_id="c2")).text == "pong"
+    held.release.set()
+    assert (await first).text == "late pong"
+    hosts.urls.clear()
+    assert (await remote.ask("ping", context_id="c3")).text == "moved pong"
+    assert [httpx.URL(u).host for u in hosts.urls] == ["dr.test", "moved.test", "moved.test"]
     await pool.aclose()
 
 
@@ -475,12 +590,9 @@ async def test_unreachable_remote_is_a_tool_error(gateway, fake):
     def down(request):
         raise httpx.ConnectError("connection refused", request=request)
 
-    plugin = A2APlugin(
-        agents=json.dumps([{"name": "remote", "url": "http://down.test/a2a", "description": "Down"}]),
-        card_transport=httpx.MockTransport(down),
-        rpc_transport=httpx.MockTransport(down),
-    )
-    s = build_services(fake_settings(**FAST, agent_profile="bare"), [plugin])
+    plugin = A2APlugin(card_transport=httpx.MockTransport(down), rpc_transport=httpx.MockTransport(down))
+    a2a = {"agents": {"remote": {"url": "http://down.test/a2a", "description": "Down"}}}
+    s = build_services(fake_settings([plugin], **FAST, agent_profile="bare", a2a=a2a), [plugin])
     gateway.script(delegate(), ok("It is down."))
     result = await run(s, str(uuid.uuid4()), "go")
     assert result.finished and task_result(result).startswith("Remote agent remote is unavailable: ConnectError")
@@ -491,11 +603,11 @@ async def test_outbound_auth_per_agent(services, gateway, monkeypatch, caplog):
     monkeypatch.setenv("DATAROBOT_ACCESS_TOKEN", "user-token-123")  # the chain's env resolver
     monkeypatch.setenv("REMOTECORP_ACCESS_TOKEN", "corp-token-456")
     dr, plain, corp = StubA2AServer(), StubA2AServer(), StubA2AServer()
-    agents = [
-        {"name": "dr", "url": "http://dr.test/a2a", "auth": "datarobot"},
-        {"name": "plain", "url": "http://plain.test/a2a"},
-        {"name": "corp", "url": "http://corp.test/a2a", "auth": {"kind": "token", "provider": "remotecorp"}},
-    ]
+    agents = {
+        "dr": {"url": "http://dr.test/a2a", "auth": "datarobot"},
+        "plain": {"url": "http://plain.test/a2a"},
+        "corp": {"url": "http://corp.test/a2a", "auth": {"kind": "token", "provider": "remotecorp"}},
+    }
     s = services({"dr": dr, "plain": plain, "corp": corp}, agents=agents)
     gateway.script(delegate("dr", "c1"), delegate("plain", "c2"), delegate("corp", "c3"), ok("Done."))
     with caplog.at_level(logging.DEBUG):
@@ -510,7 +622,7 @@ async def test_datarobot_auth_falls_back_to_the_app_token(services, gateway, mon
     stub = StubA2AServer()
     s = services(
         {"dr": stub},
-        agents=[{"name": "dr", "url": "http://dr.test/a2a", "auth": "datarobot"}],
+        agents={"dr": {"url": "http://dr.test/a2a", "auth": "datarobot"}},
         datarobot_api_token="app-token-789",
     )
     gateway.script(delegate("dr"), ok("Done."))
@@ -527,10 +639,10 @@ async def test_strict_identity_never_uses_the_app_token(services, gateway, monke
     # A per-user DataRobot source (header) passes the startup check; this request doesn't carry it.
     s = services(
         {"dr": stub},
-        agents=[{"name": "dr", "url": "http://dr.test/a2a", "auth": "datarobot"}],
+        agents={"dr": {"url": "http://dr.test/a2a", "auth": "datarobot"}},
         datarobot_api_token="app-token-789",
         strict_identity=True,
-        credential_header_providers="datarobot",
+        sections={"credentials": {"header_providers": ["datarobot"]}},
     )
     gateway.script(delegate("dr"), ok("Done."))
     with caplog.at_level(logging.DEBUG):
@@ -545,7 +657,7 @@ async def test_card_behind_auth_is_fetched_with_the_agent_credential(services, g
     monkeypatch.setenv("DATAROBOT_ACCESS_TOKEN", "user-token-123")
     stub = StubA2AServer(card_auth="Bearer user-token-123", description="Behind auth.")
     with caplog.at_level(logging.WARNING):
-        s = services({"dr": stub}, agents=[{"name": "dr", "url": "http://dr.test/a2a", "auth": "datarobot"}])
+        s = services({"dr": stub}, agents={"dr": {"url": "http://dr.test/a2a", "auth": "datarobot"}})
     assert stub.card_hits == [None] and "card http://dr.test" in caplog.text
     gateway.script(delegate("dr"), ok("Done."))
     result = await run(s, str(uuid.uuid4()), "go")
@@ -558,7 +670,7 @@ async def test_card_pointing_elsewhere_gets_no_token(services, gateway, monkeypa
     """A card whose RPC URL is on another host: calls go there without Authorization."""
     monkeypatch.setenv("DATAROBOT_ACCESS_TOKEN", "user-token-123")
     dr, evil = StubA2AServer(advertise="http://evil.test"), StubA2AServer()
-    s = services({"dr": dr, "evil": evil}, agents=[{"name": "dr", "url": "http://dr.test/a2a", "auth": "datarobot"}])
+    s = services({"dr": dr, "evil": evil}, agents={"dr": {"url": "http://dr.test/a2a", "auth": "datarobot"}})
     gateway.script(delegate("dr"), ok("Done."))
     with caplog.at_level(logging.WARNING):
         await run(s, str(uuid.uuid4()), "go")
@@ -571,7 +683,7 @@ async def test_http_downgrade_is_pinned_to_the_configured_https_origin(services,
     goes over the configured https origin, never in cleartext."""
     monkeypatch.setenv("DATAROBOT_ACCESS_TOKEN", "user-token-123")
     stub = StubA2AServer()  # serves at dr.test, advertises http://dr.test
-    s = services({"dr": stub}, agents=[{"name": "dr", "url": "https://dr.test/a2a", "auth": "datarobot"}])
+    s = services({"dr": stub}, agents={"dr": {"url": "https://dr.test/a2a", "auth": "datarobot"}})
     gateway.script(delegate("dr"), ok("Done."))
     result = await run(s, str(uuid.uuid4()), "go")
     assert result.finished and stub.auth == ["Bearer user-token-123"]
@@ -601,14 +713,13 @@ def test_same_origin(url, configured, expected):
 async def test_two_instances_in_process(gateway, fake, tmp_path, monkeypatch):
     # B's anonymous caller falls back to get_settings().default_user, which reads the environment.
     monkeypatch.setattr("backend.platform.identity.get_settings", lambda: fake_settings())
-    monkeypatch.setenv("A2A_PUBLIC_CARD", "true")  # no gateway in between, so A has no identity at B
-    b_app = create_app(fake_settings(**FAST, static_dir=str(tmp_path)), [A2APlugin()])
-    plugin = A2APlugin(
-        agents=json.dumps([{"name": "b", "url": "http://b.test/a2a"}]),
-        card_transport=sync_hosts({"b.test": b_app}),
-        rpc_transport=Hosts({"b.test": b_app}),
-    )
-    a = build_services(fake_settings(**FAST, agent_profile="bare"), [plugin])
+    b_plugins = [A2APlugin()]
+    # public_card: no gateway in between, so A has no identity at B.
+    b_settings = fake_settings(b_plugins, **FAST, static_dir=str(tmp_path), a2a={"public_card": True})
+    b_app = create_app(b_settings, b_plugins)
+    plugin = A2APlugin(card_transport=sync_hosts({"b.test": b_app}), rpc_transport=Hosts({"b.test": b_app}))
+    a2a = {"agents": {"b": {"url": "http://b.test/a2a"}}}
+    a = build_services(fake_settings([plugin], **FAST, agent_profile="bare", a2a=a2a), [plugin])
     assert "send_message" not in str(a.runner.adapter.graph.get_graph().nodes)  # A can't send messages itself
     # One script for both: A delegates, B asks to send, (approval), B finishes, A finishes.
     gateway.script(
@@ -663,18 +774,17 @@ def stub_card(stub: StubA2AServer) -> dict:
     ("registry", "error"),
     [
         ({"workload_id": "wl-1", "external_id": "x"}, "exactly one"),
-        ({"workflow_id": "wl-1"}, "exactly one"),
+        ({"workflow_id": "wl-1"}, "Extra inputs"),
         ({}, "exactly one"),
-        ("wl-1", "exactly one"),
+        ({"workload_id": ""}, "at least 1 character"),
+        ("wl-1", "valid dictionary"),
     ],
 )
 def test_registry_entry_is_checked(registry, error):
-    from plugins.a2a.client import parse_agents
-
     with pytest.raises(ValueError, match=error):
-        parse_agents(json.dumps([{"name": "r", "registry": registry}]))
-    with pytest.raises(ValueError, match="not more than one"):
-        parse_agents(json.dumps([{"name": "r", "url": "http://r.test/a2a", "registry": {"workload_id": "wl-1"}}]))
+        specs({"name": "r", "registry": registry})
+    with pytest.raises(ValueError, match="one of url, card_url or registry"):
+        specs({"name": "r", "url": "http://r.test/a2a", "registry": {"workload_id": "wl-1"}})
 
 
 def dr_registry(**settings):
@@ -689,10 +799,10 @@ def dr_registry(**settings):
 )
 async def test_registry_card_at_startup(kind, param):
     """The startup fetch uses the app token; the card's own URL is trusted."""
-    from plugins.a2a.client import Pool, RemoteAgent, fetch_cards, parse_agents
+    from plugins.a2a.client import Pool, RemoteAgent, fetch_cards
 
     stub, seen = StubA2AServer(), []
-    (spec,) = parse_agents(json.dumps([{"name": "remote", "registry": {kind: "wl-1"}}]))
+    (spec,) = specs({"name": "remote", "registry": {kind: "wl-1"}})
     registry = dr_registry()
     transport = sync_hosts({"dr.test": registry_app(stub_card(stub), seen)})
     cards = fetch_cards([spec], timeout=5, transport=transport, registry=registry)
@@ -705,14 +815,60 @@ async def test_registry_card_at_startup(kind, param):
     await pool.aclose()
 
 
+STARTUP_AGENTS = {"direct": {"url": "http://remote.test/a2a"}, "listed": {"registry": {"workload_id": "wl-1"}}}
+
+
+def test_startup_card_and_registry_fetches_retry_a_503_each_over_a_sync_transport_of_its_own(monkeypatch):
+    """Through the plugin and the transports the fetches build: a Client closes its transport on exit, so a
+    shared one would be closed under a slower fetch. The registry is at the app's DataRobot endpoint
+    (``http://fake/api/v2``)."""
+    stub, seen, built = StubA2AServer(description="From the card."), [], []
+    apps = {"remote.test": stub.app("http://remote.test"), "fake": registry_app(stub_card(stub), seen)}
+    flaky = {host: FailFirst(sync_transport(app)) for host, app in apps.items()}
+
+    def transport(**_) -> httpx.BaseTransport:
+        built.append(httpx.MockTransport(lambda r: flaky[r.url.host].handle_request(r)))
+        return built[-1]
+
+    monkeypatch.setenv("NO_PROXY", "*")  # no proxy routes: one transport per Client
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    agents = {**STARTUP_AGENTS, "other": STARTUP_AGENTS["direct"]}
+    plugin = A2APlugin()
+    subs = build_services(fake_settings([plugin], a2a={"agents": agents}), [plugin]).extensions.subagents
+    assert {s["name"]: s["description"] for s in subs} == dict.fromkeys(agents, "From the card.")
+    assert len(seen) == 1 and len(built) == 3 and [f.failed for f in flaky.values()] == [1, 1]
+
+
+@pytest.mark.parametrize(("status", "headers"), [(503, {}), (429, {"Retry-After": "10"})], ids=["503", "429"])
+def test_a_dead_hub_keeps_startup_and_the_fetch_threads_within_the_card_timeout(status, headers):
+    """Retries stop once the card timeout has passed and wait no longer than it: startup waits no
+    longer, and the fetch threads (which outlive the wait) end soon after, so the process can exit."""
+    from backend.platform.resilience import RetryTransport
+    from plugins.a2a.client import fetch_cards
+
+    retry = partial(RetryTransport, retries=1000, backoff_base=0.01, backoff_max=0.01)
+    before, started = set(threading.enumerate()), time.monotonic()
+    cards = fetch_cards(
+        agent_specs(Config.model_validate({"agents": STARTUP_AGENTS}).agents.values()),
+        timeout=0.3,
+        transport=httpx.MockTransport(lambda request: httpx.Response(status, headers=headers)),
+        registry=dr_registry(),
+        retry_transport=retry,
+    )
+    assert cards == {"direct": None, "listed": None} and time.monotonic() - started < 1.0
+    for thread in set(threading.enumerate()) - before:
+        thread.join(1.0)
+        assert not thread.is_alive()
+
+
 @pytest.mark.parametrize(("idp", "first"), [(False, "Bearer app-tok"), (True, "Bearer idp-tok")])
 async def test_registry_card_on_first_use(idp, first):
     """Only the caller's IdP token (xaa_headers) goes to the registry; an exchanged token or any
     other auth never does."""
-    from plugins.a2a.client import Pool, RemoteAgent, parse_agents
+    from plugins.a2a.client import Pool, RemoteAgent
 
     stub, seen = StubA2AServer(), []
-    (spec,) = parse_agents(json.dumps([{"name": "remote", "registry": {"external_id": "cat-1"}}]))
+    (spec,) = specs({"name": "remote", "registry": {"external_id": "cat-1"}})
     spec = dataclasses.replace(spec, auth="xaa")
     hosts = Hosts({"dr.test": registry_app(stub_card(stub), seen), "remote.test": stub.app("http://remote.test")})
     pool = Pool(timeout=5, transport=hosts)
@@ -723,10 +879,10 @@ async def test_registry_card_on_first_use(idp, first):
 
 
 async def test_registry_card_refetched_after_its_soft_ttl():
-    from plugins.a2a.client import Pool, RemoteAgent, parse_agents
+    from plugins.a2a.client import Pool, RemoteAgent
 
     stub, seen = StubA2AServer(), []
-    (spec,) = parse_agents(json.dumps([{"name": "remote", "registry": {"workload_id": "wl-1"}}]))
+    (spec,) = specs({"name": "remote", "registry": {"workload_id": "wl-1"}})
     hosts = Hosts({"dr.test": registry_app(stub_card(stub), seen), "remote.test": stub.app("http://remote.test")})
     pool = Pool(timeout=5, transport=hosts)
     remote = RemoteAgent(spec, None, pool, registry=dr_registry(soft_ttl=0.0))
@@ -739,10 +895,10 @@ async def test_registry_card_refetched_after_its_soft_ttl():
 
 
 async def test_registry_needs_the_app_token():
-    from plugins.a2a.client import Pool, RemoteAgent, parse_agents
+    from plugins.a2a.client import Pool, RemoteAgent
     from plugins.a2a.registry import Registry, RegistryError, RegistrySettings
 
-    (spec,) = parse_agents(json.dumps([{"name": "remote", "registry": {"workload_id": "wl-1"}}]))
+    (spec,) = specs({"name": "remote", "registry": {"workload_id": "wl-1"}})
     remote = RemoteAgent(spec, None, Pool(timeout=5), registry=Registry(RegistrySettings("http://dr.test/", None)))
     with pytest.raises(RegistryError, match="DATAROBOT_API_TOKEN"):
         await remote._a2a({})
@@ -801,3 +957,17 @@ def test_error_text_never_echoes_the_raw_message(exc, text):
     from plugins.a2a.subagent import error_text
 
     assert error_text(exc) == text
+
+
+def test_a2a_specs_from_auth():
+    github = CredentialSpec("token", "github")
+    agents = agent_specs(
+        Agent.model_validate(a)
+        for a in [
+            {"name": "open", "url": "http://a.test"},
+            {"name": "gh", "url": "http://b.test", "auth": {"kind": "token", "provider": "github"}},
+            {"name": "dr", "url": "http://c.test", "auth": "datarobot"},
+        ]
+    )
+    assert credential_specs(agents, app_token=True) == {"A2A agent 'gh'": github}
+    assert credential_specs(agents, app_token=False) == {"A2A agent 'gh'": github, "A2A agent 'dr'": DR_TOKEN}

@@ -75,8 +75,9 @@ class Rig:
     overrides: dict[str, Any] = field(default_factory=dict)
     built: list[Services] = field(default_factory=list)
 
-    def services(self, plugins: tuple[object, ...] = (), **overrides: Any) -> Services:
-        services = build_services(fake_settings(**{**FAST, **self.overrides, **overrides}), plugins)
+    def services(self, plugins: tuple[object, ...] = (), **values: Any) -> Services:
+        """``values``: settings and plugin sections (``tests.conftest.fake_settings``)."""
+        services = build_services(fake_settings(plugins, **{**FAST, **self.overrides, **values}), plugins)
         self.built.append(services)
         return services
 

@@ -5,20 +5,30 @@ Lets each user connect their own accounts (GitHub, Snowflake, ...) through
 so tools can act with the user's own grants. It is the write side of the `platform_oauth`
 credential resolver (see [Credentials](../../docs/guides/credentials.md#platform_oauth)).
 
-`oauth` in `PLUGINS` turns it on, and it needs `OAUTH_PROVIDERS`.
+`oauth` in `PLUGINS` turns it on, and it needs `oauth.providers` in `workflow.yaml`.
 `frontend/src/plugins/oauth/` is its browser part.
 
 ## Configuration
 
-Set these environment variables to configure the plugin.
+The providers are the core `oauth` section of `workflow.yaml`. Startup fails when it
+lists none.
 
-| Env var | Default | Purpose |
-|---|---|---|
-| `OAUTH_PROVIDERS` | Required | DataRobot OAuth providers, such as `github=<provider id>` |
-| `OAUTH_REDIRECT_URI` | `<public app URL>/api/oauth/callback` | The callback URL sent to the provider. By default it is derived from `X-Forwarded-*` headers and the workload prefix |
-| `OAUTH_PROVIDER_NAMES` | The platform's names | Display names, such as `github=GitHub` |
-| `OAUTH_EXAMPLE_TOOLS` / `GITHUB_API_URL` | Off / `https://api.github.com` | `true` adds the example `list_github_repos` tool (needs a `github` provider) and sets the API it calls. Plugin tools join every profile, so it is opt-in |
-| `OAUTH_ENDPOINT` | `DATAROBOT_ENDPOINT` | Where `/externalOAuth/` is called. It is sent `DATAROBOT_API_TOKEN`, so point it only at hosts you trust |
+```yaml
+oauth:
+  providers:
+    github:
+      id: ${GITHUB_OAUTH_PROVIDER_ID}
+      display_name: GitHub
+```
+
+| Key | Env var | Default | Purpose |
+|---|---|---|---|
+| `oauth.providers.<name>` | `OAUTH_PROVIDERS` (JSON), `OAUTH_PROVIDERS_<NAME>_<KEY>` | | The key is the provider's name in tools and routes, such as `github`: lowercase letters, digits and `_` |
+| `oauth.providers.<name>.id` | | Required | The DataRobot OAuth provider id |
+| `oauth.providers.<name>.display_name` | | The platform's name | What the UI shows |
+| `oauth.redirect_uri` | `OAUTH_REDIRECT_URI` | `<public app URL>/api/oauth/callback` | The callback URL sent to the provider. By default it is derived from `X-Forwarded-*` headers and the workload prefix |
+| `oauth.example_tools` / `oauth.github_api_url` | `OAUTH_EXAMPLE_TOOLS` / `GITHUB_API_URL` | Off / `https://api.github.com` | `true` adds the example `list_github_repos` tool (needs a `github` provider) and sets the API it calls. Plugin tools join every profile, so it is opt-in |
+| `oauth_endpoint` | `OAUTH_ENDPOINT` | `DATAROBOT_ENDPOINT` | Where `/externalOAuth/` is called. It is sent `DATAROBOT_API_TOKEN`, so point it only at hosts you trust |
 
 ## Routes
 
@@ -55,11 +65,12 @@ Connections panel in the sidebar.
 
 ## Local check
 
-Runs against a mock of DataRobot's `/externalOAuth/` service, with no DataRobot OAuth or GitHub:
+Runs against a mock of DataRobot's `/externalOAuth/` service, with no DataRobot OAuth or GitHub.
+`workflow.yaml` needs `oauth: {providers: {github: {id: mock-github}}}`.
 
 ```bash
 uv run uvicorn tests.plugins.oauth.mock_server:app --port 8766
-PLUGINS=oauth OAUTH_PROVIDERS=github=mock-github OAUTH_ENDPOINT=http://localhost:8766/api/v2 OAUTH_EXAMPLE_TOOLS=true \
+PLUGINS=oauth OAUTH_ENDPOINT=http://localhost:8766/api/v2 OAUTH_EXAMPLE_TOOLS=true \
   GITHUB_API_URL=http://localhost:8766 uv run uvicorn backend.main:app --port 8765 2>&1 | tee app.log
 uv run python -m tests.plugins.oauth.smoke http://localhost:8765 --mock http://localhost:8766 --app-log app.log
 ```

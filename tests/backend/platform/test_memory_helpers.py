@@ -6,7 +6,7 @@ import pytest
 from datarobot.application_utils.persistence import DRMemoryNotFoundError, DRMemoryVersionConflictError
 
 from backend.platform.memory import MemoryContext, cas_patch, create_or_adopt, find
-from tests.conftest import fake_settings
+from tests.conftest import ENDPOINT, fake_settings
 
 
 def conflict() -> DRMemoryVersionConflictError:
@@ -131,3 +131,22 @@ async def test_a_missing_space_id_fails_and_creates_nothing(fake):
     with pytest.raises(RuntimeError, match="MEMORY_SPACE_ID is not set"):
         await memory.space()
     assert not fake.calls
+
+
+@pytest.mark.parametrize(
+    "env, expected",
+    [
+        ({}, ENDPOINT),
+        ({"DR_WORKLOAD_EXTERNAL_URL_HOST": "enclave.test"}, ENDPOINT),  # no prefix: not an Enclave route
+        (
+            {"DR_WORKLOAD_EXTERNAL_URL_HOST": "enclave.test", "DR_WORKLOAD_EXTERNAL_URL_PREFIX": "/workloads/w1/"},
+            "https://enclave.test/api/v2",
+        ),
+    ],
+)
+def test_enclave_endpoint(monkeypatch, env, expected):
+    for name in ("DR_WORKLOAD_EXTERNAL_URL_HOST", "DR_WORKLOAD_EXTERNAL_URL_PREFIX"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert fake_settings().enclave_endpoint == expected

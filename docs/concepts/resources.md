@@ -72,8 +72,7 @@ sequenceDiagram
   T->>T: dr dotenv setup, install
   T->>P: pulumi up (dev stack)
   P->>D: create use case, memory space
-  P-->>T: ids
-  T->>T: write DATAROBOT_USE_CASE_ID, MEMORY_SPACE_ID to .env
+  P->>P: write DATAROBOT_USE_CASE_ID, MEMORY_SPACE_ID to .env
   U->>T: task dev
   Note over T: the backend reads .env
 ```
@@ -95,8 +94,7 @@ sequenceDiagram
   U->>T: task deploy
   T->>P: pulumi up (deployed stack)
   P->>D: create or update use case, memory space
-  P-->>T: ids
-  T->>T: write useCaseId and MEMORY_SPACE_ID into .datarobot.yaml
+  P->>P: write useCaseId and MEMORY_SPACE_ID into .datarobot.yaml, PLUGINS into .deploy.env
   T->>C: dr workload up
   C->>D: build the image, create or roll the workload, link it to the use case
 ```
@@ -107,6 +105,15 @@ manifest is rewritten to the same text, and `dr workload up` reports "Already up
 Commit `.datarobot.yaml` after the first deploy. It holds the `workloadId`, `useCaseId` and the
 infra outputs block, so other clones deploy the same workload on the same resources. Pulumi's
 state is not in the repo: use a shared backend (Pulumi Cloud, or a bucket) for a team.
+
+### Build settings
+
+`dr workload up` builds the image from the uploaded tree, without build args, and uploads neither
+`.env` nor `.datarobot.yaml`. So a value the build needs goes in `.deploy.env`: Pulumi writes it in
+`task deploy`, git ignores it, and the upload includes it. It holds `PLUGINS` (which plugins'
+libraries the image installs) and never a secret. A changed value changes the tree, so the next
+deploy rebuilds. The build fails without the file: deploy with `task deploy`, not a bare
+`dr workload up`.
 
 ## The use case link
 
@@ -124,15 +131,15 @@ has a field for it.
 
 ## Passing a new resource to the app
 
-Declare it in `infra/__main__.py` and export its id under an env-var-shaped name:
+Declare it in `infra/__main__.py` and add its id to `outputs` under an env-var-shaped name:
 
 ```python
-pulumi.export("MY_THING_ID", thing.id)
+outputs["MY_THING_ID"] = thing.id
 ```
 
-The next `task deploy` writes it between `# >>> infra outputs` and `# <<< infra outputs` in
-`.datarobot.yaml`. Removing the export removes the variable. Export ids, never secrets: store a
-secret as a DataRobot credential and export the credential's id.
+The next `task deploy` exports it and writes it between `# >>> infra outputs` and
+`# <<< infra outputs` in `.datarobot.yaml`. Removing it removes the variable. Export ids, never
+secrets: store a secret as a DataRobot credential and export the credential's id.
 
 ## Cleaning up
 

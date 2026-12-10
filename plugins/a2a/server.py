@@ -596,11 +596,11 @@ class CardConfig:
     description: str
     skills: list[dict[str, Any]]
     version: str = "0.1.0"
-    xaa: FlowParams | None = None  # A2A_XAA_*: the card advertises XAA (see xaa.add_auth)
-    external_id: str | None = None  # A2A_EXTERNAL_ID
+    xaa: FlowParams | None = None  # the xaa section's own flow: the card advertises XAA (see xaa.add_auth)
+    external_id: str | None = None  # a2a.external_id
     workload_id: str | None = None  # Settings.workload_id
-    public: bool = False  # A2A_PUBLIC_CARD: callers without identity get the redacted card, not 404
-    public_skills: bool = False  # A2A_PUBLIC_CARD_SKILLS: the redacted card keeps the skills
+    public: bool = False  # a2a.public_card: callers without identity get the redacted card, not 404
+    public_skills: bool = False  # a2a.public_card_skills: the redacted card keeps the skills
 
 
 def agent_card(config: CardConfig, url: str) -> AgentCard:
@@ -650,7 +650,7 @@ def public_base(request: Request, root_path: str, endpoint: str = "") -> str:
 
     A deployed request without X-Forwarded-Prefix didn't come through the edge: the Workload
     API's agent-card sync calls the container directly, with the in-cluster host. Its card is the
-    one the registry stores, so it names the edge instead: ``endpoint``'s (DATAROBOT_ENDPOINT's)
+    one the registry stores, so it names the edge instead: ``endpoint``'s (``Settings.public_endpoint``)
     scheme and host, plus ``root_path``."""
     headers = request.headers
     if endpoint and root_path and "x-forwarded-prefix" not in headers:
@@ -673,7 +673,7 @@ def build_router(
     endpoint: str = "",
     public_url: str = "",
 ) -> APIRouter:
-    """``public_url`` (``A2A_PUBLIC_URL``), when set, is the JSON-RPC URL the card advertises;
+    """``public_url`` (``a2a.public_url``), when set, is the JSON-RPC URL the card advertises;
     otherwise it is derived per request (``public_base``)."""
     router = APIRouter()
 
@@ -686,7 +686,7 @@ def build_router(
         if not caller().stable:  # no x-datarobot-user-id: email or login headers don't count
             if not card.public:
                 # The same answer as for no agent, so a scanner can't find live agents.
-                logger.info("Agent card refused: no user identity, and A2A_PUBLIC_CARD is off")
+                logger.info("Agent card refused: no user identity, and a2a.public_card is off")
                 return JSONResponse({"detail": "Not Found"}, status_code=404)
             redact(served, skills=card.public_skills)
         return JSONResponse(card_json(served))

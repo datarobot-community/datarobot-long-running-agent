@@ -11,7 +11,7 @@ import importlib.metadata
 import logging
 import pkgutil
 import re
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import cache
@@ -21,6 +21,8 @@ import pluggy
 
 import core.hooks as hookspecs
 from core.hooks import Late, PluginContext, hookimpl
+
+from .config import Settings, read_settings
 
 if TYPE_CHECKING:
     from deepagents import CompiledSubAgent, SubAgent
@@ -39,6 +41,7 @@ __all__ = [
     "PluginContext",
     "PluginLoadError",
     "available_plugins",
+    "config_sections",
     "create_plugin_manager",
     "hookimpl",
     "load_plugins",
@@ -106,7 +109,7 @@ def _installed(distribution: str) -> bool:
 
 
 def _install_hint(name: str) -> str:
-    return f"Install it (uv sync --all-extras; the image installs every extra) or remove {name} from PLUGINS."
+    return f"Run task install with it in PLUGINS (a deployed workload: task deploy), or remove {name} from PLUGINS."
 
 
 def _import_problem(name: str, error: ModuleNotFoundError, available: Callable[[], str]) -> str:
@@ -204,6 +207,18 @@ def load_plugins(names: Iterable[str]) -> list[object]:
     if problems:
         raise PluginLoadError(problems)
     return plugins
+
+
+def config_sections(plugins: Iterable[object]) -> dict[str, Any]:
+    """``{plugin name: its workflow.yaml section model}`` for the plugins that declare one."""
+    return {plugin_name(p): model for p in plugins if (model := getattr(p, "config_model", None))}
+
+
+def load_settings(plugins: Sequence[object] = (), *args: Any, **kwargs: Any) -> Settings:
+    """``backend.config.read_settings`` with the sections of ``plugins``; the sections of plugins
+    that aren't loaded are skipped."""
+    sections = config_sections(plugins)
+    return read_settings(sections, set(available_plugins()) - set(sections), *args, **kwargs)
 
 
 def plugin_name(plugin: object) -> str:

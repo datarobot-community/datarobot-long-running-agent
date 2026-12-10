@@ -21,7 +21,7 @@ ON = {
 
 
 @pytest.fixture(autouse=True)
-def _uninstall():
+def uninstall():
     tensile.otel.uninstall()
     yield
     tensile.otel.uninstall()

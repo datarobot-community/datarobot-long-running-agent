@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from core.config import parse_list, parse_mapping
-from core.credentials import CredentialResolver
+from core.credentials import DEFAULT_CACHE_SECONDS, CredentialResolver
 from core.storage import DocStore
 
 from .chain import CredentialChain, build_chain
@@ -25,7 +25,6 @@ DATAROBOT_PROVIDER = "datarobot"
 def build_default_chain(
     order: str | Sequence[str] = DEFAULT_ORDER,
     *,
-    env_mapping: str | Mapping[str, str] = "",
     header_providers: str | Sequence[str] = "",
     external_provider: str | None = "external",
     oauth_providers: str | Mapping[str, str] = "",
@@ -33,6 +32,9 @@ def build_default_chain(
     datarobot_endpoint: str | None = None,
     datarobot_api_token: str | None = None,
     store: DocStore | None = None,
+    session_secret_key: str = "",
+    session_secret_key_previous: str = "",
+    cache_seconds: float = DEFAULT_CACHE_SECONDS,
     extra: Mapping[str, CredentialResolver] | None = None,
     oauth_factory: Callable[[list[str], str, str], Any] = oauth_component,
 ) -> CredentialChain:
@@ -51,13 +53,17 @@ def build_default_chain(
         if store is None or not datarobot_endpoint or not datarobot_api_token:
             raise ValueError("PlatformOAuth needs the app store and the DataRobot endpoint and token")
         component = oauth_factory(list(providers.values()), datarobot_endpoint, datarobot_api_token)
-        platform = PlatformOAuth(component, providers, store)
+        platform = PlatformOAuth(component, providers, store, max_age=cache_seconds)
     headers = ForwardedHeaders(external_provider or None, parse_list(header_providers))
     builtins: dict[str, CredentialResolver | None] = {
-        "env": EnvCredentials(parse_mapping(env_mapping), exclude=per_user if strict else ()),
+        "env": EnvCredentials(exclude=per_user if strict else ()),
         "headers": headers,
-        "stored": StoredTokens.from_env(store, headers) if store is not None else None,
+        "stored": (
+            StoredTokens.from_secret(store, headers, session_secret_key, session_secret_key_previous)
+            if store is not None
+            else None
+        ),
         "platform_oauth": platform,
         "signin": SignIn(external_provider or None),
     }
-    return build_chain(parse_list(order), builtins, extra)
+    return build_chain(parse_list(order), builtins, extra, max_age=cache_seconds)

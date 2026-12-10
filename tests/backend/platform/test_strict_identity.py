@@ -7,7 +7,6 @@ import json
 
 import pytest
 
-from backend.config import Settings
 from backend.platform import identity
 from backend.platform.credentials import (
     CredentialNeeded,
@@ -17,6 +16,7 @@ from backend.platform.credentials import (
     build_default_chain,
 )
 from backend.platform.identity import Caller, IdentityError, resolve_identity
+from tests.conftest import env_settings
 
 ENVIRON = {
     "DATAROBOT_ACCESS_TOKEN": "shared-dr",
@@ -49,9 +49,9 @@ def chain(strict: bool, monkeypatch):
 
 def test_setting_defaults_off(monkeypatch):
     monkeypatch.delenv("STRICT_IDENTITY", raising=False)
-    assert Settings(datarobot_endpoint="e", datarobot_api_token="t").strict_identity is False
+    assert env_settings().strict_identity is False
     monkeypatch.setenv("STRICT_IDENTITY", "True")
-    assert Settings(datarobot_endpoint="e", datarobot_api_token="t").strict_identity is True
+    assert env_settings().strict_identity is True
 
 
 async def test_env_exclude_skips_only_listed_token_providers():

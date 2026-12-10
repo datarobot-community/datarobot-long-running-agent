@@ -1,4 +1,4 @@
--- Seed for the local DuckDB source (tests/plugins/jdbc/smoke.py, the JDBC plugin README's example).
+-- The demo DuckDB source's tables: the jdbc plugin's default source, and its tests.
 -- Runs on every first open of the source, so it replaces what is there.
 CREATE OR REPLACE TABLE customers (id INTEGER PRIMARY KEY, name VARCHAR, region VARCHAR);
 INSERT INTO customers VALUES

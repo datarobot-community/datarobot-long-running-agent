@@ -9,9 +9,9 @@ import pytest
 
 from backend.extensions import hookimpl
 from backend.loader import ReadOnlyFilesystemBackend
+from tests.backend.test_plugin_host import PLUGIN_ENV
 from tests.fakes.gateway import FakeGateway, ok, tool_call
 from tests.fakes.runner_rig import Rig, install, run
-from tests.plugins.test_plugin_store import PLUGIN_ENV
 
 
 class DataPlugin:
@@ -77,3 +77,11 @@ def test_run_overlapping_routes_raises(rig, data):
         rig.services((DataPlugin(data), DataPlugin(data, "/data/sub/", "sub")))
     with pytest.raises(ValueError, match="Backend route '/data/' is registered by two plugins"):
         rig.services((DataPlugin(data), DataPlugin(data, name="again")))
+
+
+async def test_a_run_takes_more_than_25_graph_steps(rig, data):
+    services = rig.services((DataPlugin(data),))
+    calls = [tool_call("ls", {"path": "/data/"}, f"c{i}") for i in range(15)]
+    rig.gateway.script(*calls, ok("Done."))
+    result = await run(services, "t1", "list the data 15 times")
+    assert result.finished and not result.failed, result.events[-1]

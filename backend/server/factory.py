@@ -14,6 +14,7 @@ import threading
 from collections.abc import Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from types import FrameType
 from typing import cast
 
@@ -23,13 +24,21 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from core.storage import CheckpointStore, ThreadStore
 
 from ..config import Settings
-from ..extensions import Extensions, PluginContext, create_plugin_manager, off_reasons, plugin_name, preflight
+from ..extensions import (
+    Extensions,
+    PluginContext,
+    create_plugin_manager,
+    off_reasons,
+    plugin_name,
+    preflight,
+)
 from ..graph import AGENT_NAME, build_graph, get_profile, llm_endpoint
 from ..loader import ReadOnlyFilesystemBackend, merge_subagents
 from ..platform import capture, telemetry, tracing
 from ..platform.audience import AudienceCheck
 from ..platform.checkpointer import MemoryCheckpointStore
 from ..platform.credentials import build_default_chain, credential_spec
+from ..platform.credentials.platform_oauth import oauth_component
 from ..platform.doc_store import MemoryDocStore
 from ..platform.identity import IdentityMiddleware, current_caller
 from ..platform.memory import MemoryContext
@@ -112,6 +121,7 @@ def _on_exit_signal(shutdown: Callable[[], None]) -> Callable[[], None]:
 
 
 def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Services:
+    """``settings`` must carry the sections of ``plugins`` (``backend.config.load_settings``)."""
     if settings.run_version_mismatch not in ("flag", "refuse"):
         raise ValueError(f"RUN_VERSION_MISMATCH={settings.run_version_mismatch!r}: use flag or refuse")
     if settings.storage != "memory":
@@ -121,6 +131,8 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
     threads = MemoryThreadStore(memory)
     checkpointer = MemoryCheckpointStore(memory, cached_threads=settings.cached_threads)
 
+    # Plugin clients and platform OAuth count their retries in agent.retries (a call's own on_retry wins).
+    retry_transport = partial(RetryTransport, on_retry=telemetry.retry_recorder("http"))
     plugin_context = PluginContext(
         settings=settings,
         memory=memory,
@@ -128,7 +140,7 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
         agent_name=AGENT_NAME,
         caller=current_caller,
         telemetry=telemetry,
-        retry_transport=RetryTransport,
+        retry_transport=retry_transport,
         read_only_backend=ReadOnlyFilesystemBackend,
     )
     pm = create_plugin_manager(plugins)
@@ -148,9 +160,12 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
             else:
                 logger.info("Plugin %s: %s", name, "on" if started else "not started")
 
+    graph = build_graph(settings, checkpointer, extensions, store)
     adapter = AgentAdapter(
         name=AGENT_NAME,
-        graph=build_graph(settings, checkpointer, extensions, store),
+        graph=graph,
+        # The graph's bound config (a custom graph.py's recursion_limit) wins over the adapter's default.
+        config=graph.config,
         # Tool approval is core; plugin handlers come after it. The profile's args_schemas are
         # shown on approval cards and checked against edits (LangChain doesn't forward them).
         interrupt_handlers=[
@@ -168,16 +183,19 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
         subagent_visibility=settings.subagent_visibility,
     )
     credentials = build_default_chain(
-        settings.credential_resolvers,
-        env_mapping=settings.credential_env,
-        header_providers=settings.credential_header_providers,
+        settings.credentials.resolvers,
+        header_providers=settings.credentials.header_providers,
         external_provider=settings.external_token_provider,
-        oauth_providers=settings.oauth_providers,
+        oauth_providers=settings.oauth.ids,
         strict=settings.strict_identity,
         datarobot_endpoint=settings.oauth_endpoint or settings.datarobot_endpoint,
         datarobot_api_token=settings.datarobot_api_token,
         store=store,
+        session_secret_key=settings.session_secret_key,
+        session_secret_key_previous=settings.session_secret_key_previous,
+        cache_seconds=settings.credentials.cache_seconds,
         extra=extensions.credential_resolvers,
+        oauth_factory=partial(oauth_component, retry_transport=retry_transport),
     )
     # IDN-17: a credential configured nowhere fails here, not at the first call.
     profile = get_profile(settings.agent_profile)
@@ -218,6 +236,7 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
 
 
 def create_app(settings: Settings, plugins: Sequence[object] = ()) -> FastAPI:
+    """``settings`` must carry the sections of ``plugins`` (``backend.config.load_settings``)."""
     telemetry.configure(settings)
     capture.install(settings)  # dev only: tensile envelopes for Build Studio, on the providers above
     services = build_services(settings, plugins)
@@ -256,10 +275,8 @@ def create_app(settings: Settings, plugins: Sequence[object] = ()) -> FastAPI:
         telemetry.instrument_app(app)
     app.add_middleware(StreamingHeadersMiddleware)
     app.add_middleware(IdentityMiddleware, strict=settings.strict_identity)
-    if settings.xaa_claim_validation:
-        if settings.xaa is None or not settings.xaa.target_audience:
-            raise ValueError("XAA_CLAIM_VALIDATION is true but XAA_TOKEN_AUDIENCE is not set")
-        app.add_middleware(AudienceCheck, audience=settings.xaa.target_audience)
+    if settings.xaa and settings.xaa.claim_validation and settings.xaa.token_audience:  # XAAConfig checks both
+        app.add_middleware(AudienceCheck, audience=settings.xaa.token_audience)
 
     app.include_router(meta_router())
     if settings.memory_call_counts:

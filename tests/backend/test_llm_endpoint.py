@@ -1,7 +1,7 @@
 import pytest
 
 from backend.graph import build_model, gateway_model, llm_endpoint
-from tests.conftest import ENDPOINT, fake_settings
+from tests.conftest import ENDPOINT, env_settings, fake_settings
 
 
 @pytest.mark.parametrize(
@@ -50,7 +50,7 @@ def test_base_url_wins_over_workload():
 def test_env_vars(monkeypatch):
     monkeypatch.setenv("LLM_WORKLOAD_ID", "wl-9")
     monkeypatch.setenv("LLM_BASE_URL", "")
-    assert llm_endpoint(fake_settings()).base_url == f"{ENDPOINT}/endpoints/workloads/wl-9/v1"
+    assert llm_endpoint(env_settings()).base_url == f"{ENDPOINT}/endpoints/workloads/wl-9/v1"
 
 
 def test_build_model_uses_endpoint():

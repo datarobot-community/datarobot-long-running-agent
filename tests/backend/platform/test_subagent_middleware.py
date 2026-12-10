@@ -5,6 +5,7 @@ would auto-add it, built the way deepagents builds its own."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
 import uuid
 from typing import Any
@@ -87,6 +88,13 @@ def use_profile(monkeypatch):
 
     yield use
     graph_module.get_profile.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def no_agent_subagents(use_profile):
+    """The default profile without agent/'s own subagents: these tests count subagents, name their own and check the
+    general-purpose one the host supplies."""
+    use_profile(dataclasses.replace(graph_module.get_profile("default"), subagents=[], subagent_only_tools=frozenset()))
 
 
 @pytest.fixture
@@ -245,11 +253,15 @@ def test_harness_profile_lookup_finds_a_registered_profile(harness):
 
 
 async def test_plugin_subagent_is_traced(monkeypatch, memory, spans):
-    spec = {"name": "planner", "description": "Plans.", "system_prompt": "You plan."}
+    spec = {"name": "plugin-planner", "description": "Plans.", "system_prompt": "You plan."}
     before = copy.deepcopy(spec)
     ext = plugin_extensions(subagents=[spec])
     model, chats, under_task = await run_delegation(
-        monkeypatch, memory, spans, delegate("planner", tool_call("get_current_time", {}, "call_p"), answer("ok")), ext
+        monkeypatch,
+        memory,
+        spans,
+        delegate("plugin-planner", tool_call("get_current_time", {}, "call_p"), answer("ok")),
+        ext,
     )
     assert model.calls == 4 and len(chats) == 4
     assert sorted(s.name for s in under_task) == sorted([chats[0].name, chats[0].name, "execute_tool get_current_time"])

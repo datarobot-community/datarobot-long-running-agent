@@ -14,6 +14,9 @@ from collections.abc import Callable
 
 import httpx
 
+# The runs streamed in the current test, for the span check in conftest (otel.check_runs).
+RUNS: list[dict] = []
+
 
 def stream_run(client: httpx.Client, body: dict, headers: dict[str, str] | None = None) -> list[dict]:
     events = []
@@ -22,6 +25,8 @@ def stream_run(client: httpx.Client, body: dict, headers: dict[str, str] | None 
     headers = {"Accept": "text/event-stream", **(headers or {})}
     with client.stream("POST", "/generate/stream", json=body, headers=headers) as response:
         response.raise_for_status()
+        content_type = response.headers.get("content-type", "")
+        assert content_type.startswith("text/event-stream"), content_type
         for line in response.iter_lines():
             if first_byte is None:
                 first_byte = time.monotonic() - started
@@ -36,6 +41,14 @@ def stream_run(client: httpx.Client, body: dict, headers: dict[str, str] | None 
                 detail = event.get("toolCallName") or event.get("content") or event.get("message")
                 print(f"\n  [{kind}] {str(detail)[:200]}")
     print(f"\n  ({len(events)} events, first byte {first_byte:.2f}s, total {time.monotonic() - started:.2f}s)")
+    prompts = [m["content"] for m in body["messages"] if m["role"] == "user" and isinstance(m["content"], str)]
+    RUNS.append(
+        {
+            "thread": body["threadId"],
+            "prompt": prompts[-1] if prompts else None,
+            "text": any(e["type"] == "TEXT_MESSAGE_CONTENT" for e in events),
+        }
+    )
     return events
 
 

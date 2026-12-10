@@ -207,11 +207,11 @@ def test_builtin_tool_names_cover_deepagents():
 
 
 def test_default_profile():
+    """agent/'s tools and skills, the template's among them (an agent added to agent/ keeps them)."""
     profile = graph.get_profile("default")
-    assert [t.name for t in profile.tools] == ["get_current_time", "send_message"]
-    assert list(profile.interrupt_on) == ["send_message"]
+    assert {"get_current_time", "send_message"} <= {t.name for t in profile.tools}
+    assert "send_message" in (profile.interrupt_on or {})
     assert profile.skills_dir == AGENT_DIR / "skills"
-    assert profile.subagents == []  # blank canvas
 
 
 def test_send_message_pauses_for_approval(monkeypatch):
@@ -252,9 +252,8 @@ def test_default_profile_lists_the_example_skill(monkeypatch):
     assert "SkillsMiddleware.before_agent" in graph.nodes
     assert "SkillsMiddleware.before_model" not in graph.nodes  # UnpinnedSkillsMiddleware
     result = graph.invoke({"messages": [("user", "hi")]}, CONFIG)
-    assert [s["name"] for s in result.get("skills_metadata") or graph.get_state(CONFIG).values["skills_metadata"]] == [
-        "meeting-times"
-    ]
+    skills = result.get("skills_metadata") or graph.get_state(CONFIG).values["skills_metadata"]
+    assert "meeting-times" in [s["name"] for s in skills]
     assert "meeting-times" in model.seen[0][0].text  # the system prompt lists it
 
 
@@ -676,7 +675,7 @@ def test_mechanics_module_imports_nothing_from_backend(module):
 
 
 def test_fixtures_dir_imports_no_plugin():
-    # PLUGINS names the plugins (see test_plugin_store.py); no module of the agent imports one.
+    # PLUGINS names the plugins (see test_plugin_host.py); no module of the agent imports one.
     for path in AGENT_DIR.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ImportFrom):

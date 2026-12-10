@@ -33,17 +33,17 @@ async def list_repos(runtime: ToolRuntime[RunContext]) -> str:
 
 ## Resolver chain
 
-Resolvers run cheapest first, in the order `CREDENTIAL_RESOLVERS` sets (default
-`env,headers,stored,platform_oauth,signin`). Plugin resolvers from `app_credential_resolvers` that aren't
+Resolvers run cheapest first, in the order `credentials.resolvers` in
+[workflow.yaml](../reference/workflow-yaml.md) sets (default
+`[env, headers, stored, platform_oauth, signin]`). Plugin resolvers from `app_credential_resolvers` that aren't
 listed there go last. The first credential found wins. A resolver that can get the credential
 only with the user's help raises `CredentialNeeded`, which is held until no other resolver has
 the credential.
 
 ### `env`
 
-Reads `<PROVIDER>_ACCESS_TOKEN`, or `<PROVIDER>_<FIELD>` for other kinds. Override the variable
-names with `CREDENTIAL_ENV`, for example `github=GH_TOKEN,warehouse.user=WH_USER`. This covers
-DataRobot credentials the workload injects (`source: dr-credential` in `.datarobot.yaml`).
+Reads `<PROVIDER>_ACCESS_TOKEN`, or `<PROVIDER>_<FIELD>` for other kinds. This covers DataRobot
+credentials the workload injects (`source: dr-credential` in `.datarobot.yaml`).
 These credentials are shared by every user. Under [strict identity](#strict-identity) it skips
 tokens for providers that have a per-user source.
 
@@ -52,7 +52,7 @@ tokens for providers that have a per-user source.
 Reads `X-DataRobot-External-Access-Token` (the caller's identity provider token, set by the
 DataRobot gateway) as provider `EXTERNAL_TOKEN_PROVIDER` (default `external`). Reads
 `x-datarobot-<provider>-access-token` only for providers listed in
-`CREDENTIAL_HEADER_PROVIDERS`, because clients can send those headers themselves.
+`credentials.header_providers`, because clients can send those headers themselves.
 
 ### `stored`
 
@@ -63,8 +63,8 @@ drops them when it completes, fails or is cancelled. Off without `SESSION_SECRET
 
 ### `platform_oauth`
 
-Uses DataRobot OAuth providers, configured as `OAUTH_PROVIDERS="github=<provider id>"`. When
-`OAUTH_PROVIDERS` is empty, this resolver is off and `datarobot.auth` is never imported.
+Uses DataRobot OAuth providers, configured in `oauth.providers`
+(`{github: {id: <provider id>}}`). When there are none, this resolver is off and `datarobot.auth` is never imported.
 
 ```mermaid
 flowchart TD
@@ -122,8 +122,8 @@ client that sends it ([Who has an IdP token](../concepts/xaa.md#who-has-an-idp-t
 `STRICT_IDENTITY=true` stops a shared or app token from standing in for the user's own. It is
 off by default, and nothing changes while it is off. When it is on:
 
-- `env` serves no token for a provider that has a per-user source: one in `OAUTH_PROVIDERS` or
-  `CREDENTIAL_HEADER_PROVIDERS`, the `EXTERNAL_TOKEN_PROVIDER`, and `datarobot`. A provider
+- `env` serves no token for a provider that has a per-user source: one in `oauth.providers` or
+  `credentials.header_providers`, the `EXTERNAL_TOKEN_PROVIDER`, and `datarobot`. A provider
   configured only through `env` (a `dr-credential` service account, say) is app-scoped by
   declaration and is still served, as are non-token credentials.
 - The A2A plugin's `auth: datarobot` and the MCP plugin's `Authorization` header (on tool
@@ -132,7 +132,7 @@ off by default, and nothing changes while it is off. When it is on:
   refused with 401 (`mutable_identity`). See "User isolation" in
   [architecture.md](../concepts/architecture.md).
 
-A user credential the user can supply (an `OAUTH_PROVIDERS` provider) then pauses the run with
+A user credential the user can supply (an `oauth.providers` provider) then pauses the run with
 [`credential_required`](#the-credential_required-interrupt). One a request may lack (a header
 provider) fails the tool call with "No datarobot credential for this user", say, instead of
 running as the app. One no resolver serves at all, such as the caller's `datarobot` token on a
@@ -145,14 +145,14 @@ When the app starts, every credential its configuration needs is checked against
 - each tool's `requires_credential` spec;
 - what plugins report through the `app_credential_specs` hook: each A2A agent's `auth` token
   (and `datarobot` when no app token stands in, under `STRICT_IDENTITY` or with no
-  `DATAROBOT_API_TOKEN`), each `MCP_FORWARD_PROVIDERS` provider (and the caller's `datarobot`
-  token under `STRICT_IDENTITY`), and each `JDBC_SOURCES` source's credentials.
+  `DATAROBOT_API_TOKEN`), each MCP server's `forward_providers` (and the caller's `datarobot`
+  token under `STRICT_IDENTITY`), and each `jdbc.sources` source's credentials.
 
 If no resolver can ever serve one, `create_app` fails with one error naming each owner and
 credential, e.g. `A2A agent 'hr' needs the 'github' token credential`. "Can serve" means: `env`
 has every variable set (and, under strict, the provider isn't per-user), `headers` has the
 provider opted in or as `EXTERNAL_TOKEN_PROVIDER`, `platform_oauth` has it in
-`OAUTH_PROVIDERS`. A plugin resolver without a `serves(spec)` method counts as able to serve
+`oauth.providers`. A plugin resolver without a `serves(spec)` method counts as able to serve
 anything. `git_repos` isn't checked: public repositories need no credential.
 
 The check covers routes only: whether a request will carry a header, or the user will grant
@@ -279,5 +279,5 @@ offers Retry and Cancel.
 model. It starts its own server with a probe plugin (`tests/e2e/credential_probe.py`):
 
 ```bash
-task smoke -- tests/e2e/test_credentials.py
+task e2e -- tests/e2e/test_credentials.py
 ```

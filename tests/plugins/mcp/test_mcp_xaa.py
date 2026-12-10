@@ -1,5 +1,5 @@
 """Cross-application access (XAA) to MCP servers: the settings from the server's protected-resource metadata or
-``MCP_XAA_*``, and each call carrying the caller's exchanged token."""
+its ``xaa`` in workflow.yaml, and each call carrying the caller's exchanged token."""
 
 from __future__ import annotations
 
@@ -11,15 +11,17 @@ import httpx
 import pytest
 
 from backend.platform.identity import Caller
+from core.config import XAAConfig, XAATarget
 from core.credentials import EXTERNAL_HEADER
 from core.xaa import FlowParams
 from plugins.mcp.client import McpServer, discover
 from plugins.mcp.xaa import RETRY_AFTER, lazy_params, metadata_url, params_from_metadata
 from tests.backend.platform.test_credentials_run import raw
+from tests.fakes.flaky import FailFirst
 from tests.fakes.gateway import ok
-from tests.fakes.idp import CUSTOM_AS, ISSUER, PARAMS, FakeIdP, use_agent_key, user_token
+from tests.fakes.idp import AGENT_KEY, CUSTOM_AS, ISSUER, PARAMS, XAA_SECTION, FakeIdP, user_token
 from tests.fakes.runner_rig import run
-from tests.plugins.mcp.test_mcp_run import QUERY, plugin, query, rig, started, tool_results  # noqa: F401 - fixtures
+from tests.plugins.mcp.test_mcp_run import QUERY, plugin, query, rig, started, stub, tool_results  # noqa: F401 - fixtures
 
 BLOCK = {
     "token_exchange": {"trusted_issuer": ISSUER, "audience": CUSTOM_AS},
@@ -31,11 +33,10 @@ BLOCK = {
 }
 DOC = {"cross_application_access": BLOCK, "scopes_supported": ["read_data", "dr.impersonation"]}
 PINNED = {
-    "MCP_XAA_TRUSTED_ISSUER": ISSUER,
-    "MCP_XAA_EXCHANGE_AUDIENCE": CUSTOM_AS,
-    "MCP_XAA_TOKEN_URL": PARAMS.token_url,
-    "MCP_XAA_TOKEN_AUDIENCE": "https://agent.test/aud",
-    "MCP_XAA_SCOPES": "read_data,dr.impersonation",
+    "exchange_audience": CUSTOM_AS,
+    "token_url": PARAMS.token_url,
+    "token_audience": "https://agent.test/aud",
+    "scopes": ["read_data", "dr.impersonation"],
 }
 
 
@@ -104,11 +105,17 @@ def ada(token: str | None = None) -> Caller:
     return Caller("ada", "user:ada", headers={EXTERNAL_HEADER: token or user_token()})
 
 
+def xaa_started(rig, world: World | None = None, mcp=None, agent_xaa=XAA_SECTION, key=True, **server):  # noqa: F811
+    """The stub as an ``auth: xaa`` server (``server``: its other keys), with ``agent_xaa`` as the
+    top-level ``xaa`` section and, with ``key``, the agent's key."""
+    mcp = mcp or plugin(rig, xaa_transport=world and world.transport)
+    keys = AGENT_KEY if key else {}
+    return started(rig, mcp=mcp, servers=stub(rig, auth="xaa", **server), xaa=agent_xaa, **keys)
+
+
 async def test_listing_and_calls_carry_the_exchanged_token(rig, monkeypatch, caplog):  # noqa: F811
-    use_agent_key(monkeypatch)
     world, token = World(), user_token()
-    mcp = plugin(rig, xaa_servers="stub", xaa_transport=world.transport)
-    async with started(rig, mcp=mcp) as services:
+    async with xaa_started(rig, world) as services:
         assert world.metadata_hits == [] and rig.stub.requests == []  # nothing is read at startup
         rig.gateway.script(query(), ok("done"))
         with caplog.at_level(logging.DEBUG):
@@ -123,17 +130,25 @@ async def test_listing_and_calls_carry_the_exchanged_token(rig, monkeypatch, cap
     assert token not in caplog.text
 
 
+async def test_the_xaa_requests_retry_a_503(rig, monkeypatch):  # noqa: F811
+    world = World()
+    flaky = FailFirst(world.transport)  # the metadata read gets the 503
+    async with xaa_started(rig, mcp=plugin(rig, xaa_transport=flaky)) as services:
+        rig.gateway.script(query(), ok("done"))
+        assert (await run(services, "t1", "q", caller=ada())).finished
+    assert flaky.failed == 1 and world.metadata_hits == [metadata_url(rig.stub.url)]
+    assert all(r["headers"]["authorization"].startswith("Bearer final-for-id-jag-") for r in rig.stub.requests)
+
+
 @pytest.mark.parametrize("forward", [False, True])
 async def test_inbound_headers_are_forwarded_only_when_on(rig, monkeypatch, forward):  # noqa: F811
-    use_agent_key(monkeypatch)
     world, token = World(), user_token()
-    mcp = plugin(rig, xaa_servers="stub", xaa_transport=world.transport, forward_inbound=forward)
     caller = Caller(
         "ada",
         "user:ada",
         headers={EXTERNAL_HEADER: token, "x-datarobot-user-id": "u-1", "x-user-email": "ada@example.com"},
     )
-    async with started(rig, mcp=mcp) as services:
+    async with xaa_started(rig, world, forward_inbound_headers=forward) as services:
         rig.gateway.script(query(), ok("done"))
         assert (await run(services, "t1", "q", caller=caller)).finished
     for r in rig.stub.requests:
@@ -145,10 +160,9 @@ async def test_inbound_headers_are_forwarded_only_when_on(rig, monkeypatch, forw
 @pytest.mark.parametrize(("expires_in", "exchanges"), [(600, 1), (30, 3)])
 async def test_a_run_exchanges_once_while_the_token_is_valid(rig, monkeypatch, expires_in, exchanges):  # noqa: F811
     """Listing and two tool calls: one exchange; a token inside the expiry margin is not reused."""
-    use_agent_key(monkeypatch)
     world = World()
     world.idp.expires_in = expires_in
-    async with started(rig, mcp=plugin(rig, xaa_servers="stub", xaa_transport=world.transport)) as services:
+    async with xaa_started(rig, world) as services:
         rig.gateway.script(query(call_id="c1"), query(call_id="c2"), ok("done"))
         assert (await run(services, "t1", "q", caller=ada())).finished
     assert len(rig.stub.calls(QUERY)) == 2
@@ -156,10 +170,9 @@ async def test_a_run_exchanges_once_while_the_token_is_valid(rig, monkeypatch, e
 
 
 async def test_a_rejected_token_is_dropped_and_the_next_call_exchanges_again(rig, monkeypatch):  # noqa: F811
-    use_agent_key(monkeypatch)
     world = World()
     world.idp.expires_in = 600
-    async with started(rig, mcp=plugin(rig, xaa_servers="stub", xaa_transport=world.transport)) as services:
+    async with xaa_started(rig, world) as services:
         rig.stub.recorder.call_status = 401
 
         def recover(request):  # the server takes the next token
@@ -174,24 +187,33 @@ async def test_a_rejected_token_is_dropped_and_the_next_call_exchanges_again(rig
 
 
 async def test_pinned_settings_skip_the_metadata(rig, monkeypatch):  # noqa: F811
-    use_agent_key(monkeypatch)
-    for name, value in PINNED.items():
-        monkeypatch.setenv(name, value)
     world = World(doc=None)
-    async with started(rig, mcp=plugin(rig, xaa_servers="stub", xaa_transport=world.transport)) as services:
+    async with xaa_started(rig, world, xaa=PINNED) as services:
         rig.gateway.script(query(), ok("done"))
         assert (await run(services, "t1", "q", caller=ada())).finished
     assert world.metadata_hits == []
-    assert FlowParams.from_env("MCP_XAA_") == PARAMS
+    assert FlowParams.for_target(XAAConfig(**XAA_SECTION), XAATarget(**PINNED)) == PARAMS
     assert rig.stub.calls(QUERY)
+
+
+def test_pinned_exchange_audience_defaults_to_the_agents():
+    agent = XAAConfig(**XAA_SECTION, exchange_audience=CUSTOM_AS, token_url=f"{ISSUER}/own/token")
+    target = XAATarget(**{k: v for k, v in PINNED.items() if k != "exchange_audience"})
+    assert FlowParams.for_target(agent, target) == PARAMS
+
+
+async def test_pinned_settings_need_an_exchange_audience(rig, monkeypatch):  # noqa: F811
+    target = {k: v for k, v in PINNED.items() if k != "exchange_audience"}
+    with pytest.raises(ValueError, match="exchange_audience"):
+        async with xaa_started(rig, World(doc=None), xaa=target):
+            pass
 
 
 async def test_no_idp_token_pauses_the_listing_for_sign_in(rig, monkeypatch):  # noqa: F811
     """Listing needs the caller's IdP token: without one the run pauses before the model sees any
     tool. Resumed by a request with the token, it lists and calls. Resumed without, no tools."""
-    use_agent_key(monkeypatch)
     world = World()
-    async with started(rig, mcp=plugin(rig, xaa_servers="stub", xaa_transport=world.transport)) as services:
+    async with xaa_started(rig, world) as services:
         for thread, resumed_by, tools in (("t1", ada(), True), ("t2", Caller("ada", "user:ada"), False)):
             rig.gateway.requests.clear()
             rig.stub.recorder.reset()
@@ -207,10 +229,9 @@ async def test_no_idp_token_pauses_the_listing_for_sign_in(rig, monkeypatch):  #
 
 
 async def test_failed_exchange_on_a_call_is_a_tool_error(rig, monkeypatch):  # noqa: F811
-    use_agent_key(monkeypatch)
     world = World()
     world.idp.fail_step, world.idp.fail_after = 1, 1  # the listing's exchange works, the call's fails
-    async with started(rig, mcp=plugin(rig, xaa_servers="stub", xaa_transport=world.transport)) as services:
+    async with xaa_started(rig, world) as services:
         rig.gateway.script(query(), ok("done"))
         assert (await run(services, "t1", "q", caller=ada())).finished
     assert not rig.stub.calls(QUERY)
@@ -219,26 +240,24 @@ async def test_failed_exchange_on_a_call_is_a_tool_error(rig, monkeypatch):  # n
 
 
 async def test_no_metadata_leaves_the_server_out(rig, monkeypatch, caplog):  # noqa: F811
-    use_agent_key(monkeypatch)
     world = World(doc={"resource": "x"})
     with caplog.at_level(logging.WARNING):
-        async with started(rig, mcp=plugin(rig, xaa_servers="stub", xaa_transport=world.transport)) as services:
+        async with xaa_started(rig, world) as services:
             rig.gateway.script(ok("hi"))
             assert (await run(services, "t1", "hello", caller=ada())).finished
     assert "no 'cross_application_access' block" in caplog.text
     assert QUERY not in json.dumps(rig.gateway.requests[0].get("tools", []))
 
 
-async def test_xaa_servers_must_be_configured_servers(rig, monkeypatch):  # noqa: F811
-    use_agent_key(monkeypatch)
-    with pytest.raises(ValueError, match="MCP_XAA_SERVERS: other not in MCP_SERVERS"):
-        async with started(rig, mcp=plugin(rig, xaa_servers="other")):
+async def test_xaa_needs_the_xaa_section(rig, monkeypatch):  # noqa: F811
+    with pytest.raises(ValueError, match="xaa section"):
+        async with xaa_started(rig, agent_xaa=None):
             pass
 
 
 async def test_xaa_needs_the_agent_key(rig):  # noqa: F811
     with pytest.raises(ValueError, match="IDP_AGENT_ID"):
-        async with started(rig, mcp=plugin(rig, xaa_servers="stub")):
+        async with xaa_started(rig, key=False):
             pass
 
 
@@ -252,10 +271,9 @@ async def test_a_slow_exchange_doesnt_use_the_listing_timeout(rig):  # noqa: F81
 
 
 async def test_a_rejection_drops_only_that_servers_token(rig, monkeypatch):  # noqa: F811
-    use_agent_key(monkeypatch)
     world = World()
-    mcp = plugin(rig, xaa_servers="stub", xaa_transport=world.transport)
-    async with started(rig, mcp=mcp):
+    mcp = plugin(rig, xaa_transport=world.transport)
+    async with xaa_started(rig, mcp=mcp):
         assert mcp.toolset.refresh is not None
         assert mcp.toolset.refresh(object(), "global") is False  # not an XAA server
 

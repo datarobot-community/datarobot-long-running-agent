@@ -31,7 +31,8 @@ Pulumi stack.
 
 ### Env vars
 
-Settings reach the workload as environment variables in the manifest.
+Env-var settings reach the workload through the manifest. `workflow.yaml` is in the image; a
+`${VAR}` in it reads an env var set here.
 
 - Add settings from [Configuration](../reference/configuration.md) as `environmentVars` entries.
 - Write `source: string` on every literal entry, as the committed ones do.
@@ -43,6 +44,8 @@ Settings reach the workload as environment variables in the manifest.
 - The lines between `# >>> infra outputs` and `# <<< infra outputs` belong to `task deploy`,
   which rewrites them from the Pulumi stack on every deploy. Don't edit them, and don't declare
   those names elsewhere (see [Resources](../concepts/resources.md#passing-a-new-resource-to-the-app)).
+- So do the lines between `# >>> infra routes` and `# <<< infra routes`
+  (see [A public agent card](#optional-a-public-agent-card)).
 
 ## Deploy
 
@@ -50,7 +53,7 @@ Preview the change, then deploy:
 
 ```bash
 task deploy:plan        # dr workload up --dry-run --diff; creates and changes nothing
-task deploy             # pulumi up the deployed stack, then dr workload up
+task deploy             # pulumi up the deployed stack (checks the API contract first), then dr workload up
 dr workload status
 dr workload endpoint
 ```
@@ -60,12 +63,12 @@ Both tasks load `.env` and set `DATAROBOT_CLI_FEATURE_WORKLOAD`. Pass `-- --yes`
 
 `task deploy` first runs `pulumi up` on the deployed stack (`INFRA_STACK`, default `prod`),
 which creates the use case and the memory space on the first run, and writes their ids into
-`.datarobot.yaml`. `task deploy:plan` only copies the ids of a stack that already exists.
+`.datarobot.yaml`. `task deploy:plan` diffs the manifest as the last `task deploy` left it.
 
-Then run the smoke test through the edge:
+Then run the E2E tests through the edge:
 
 ```bash
-task smoke URL="$(dr workload endpoint)"
+task e2e URL="$(dr workload endpoint)"
 ```
 
 ### First deploy
@@ -76,7 +79,7 @@ creates a new workload, because `dr` doesn't adopt one by name.
 
 ### Deploy from a fresh clone
 
-Once the `workloadId` is committed, `dr workload up --yes` from any clone deploys onto the same
+Once the `workloadId` is committed, `task deploy -- --yes` from any clone deploys onto the same
 workload. A repeat `up` with nothing changed prints "Already up to date".
 
 `.datarobot/workload/` is local sync state and is git-ignored. A checkout without it, or whose
@@ -109,7 +112,7 @@ the agent type is opt-in.
 1. List `a2a` in `PLUGINS` in `.env` (`task deploy` passes it to the workload). In
    `.datarobot.yaml`, set `artifact.type: agent` and uncomment `a2aEnabled: true` under
    `artifact.spec`.
-2. Deploy with `dr workload up`. No `routes` are needed.
+2. Deploy with `task deploy`.
 
 Once the workload passes its readiness check, the Workload API fetches the card from the container
 at `/a2a/.well-known/agent-card.json` and stores it in the registry. It re-registers it whenever a
@@ -139,8 +142,42 @@ Things to know before you switch:
   edge's forwarded headers. The app then advertises `DATAROBOT_ENDPOINT`'s host plus the workload
   prefix. Set `A2A_PUBLIC_URL` if callers reach the agent at another address.
 - **A rejected card leaves no trace.** If the registry rejects the card (it validates against
-  A2A 0.3), there's no row, and the workload shows no error. Keep `A2A_SKILLS` small: the card
+  A2A 0.3), there's no row, and the workload shows no error. Keep `a2a.skills` small: the card
   must stay under 20 KiB. See the [A2A plugin](../../plugins/a2a/README.md#server).
+
+## Optional: a public agent card
+
+By default only callers with a DataRobot token get the agent card; anyone else gets 404, as if
+there were no agent. To let an A2A client without a token discover the agent:
+
+1. List `a2a` in `PLUGINS` and set `a2a.public_card: true` in `workflow.yaml`, or
+   `A2A_PUBLIC_CARD=true` in `.env`, which wins and is passed to the workload. A caller without a
+   token then gets the redacted card, with the skills only if `public_card_skills` is on.
+2. Deploy with `task deploy`. With the setting on, it writes the card's two paths,
+   `/a2a/.well-known/agent-card.json` and the root `/.well-known/agent-card.json` A2A clients fall
+   back to, as workload routes with `auth: optional` between the `infra routes` markers in
+   `.datarobot.yaml`. The gateway then lets a call without a token through on those paths only,
+   and still authenticates one with a token. With it off (the default), the block stays empty,
+   and a manifest without the markers deploys as it is.
+
+Check it without a token:
+
+```bash
+curl "<workload URL>/.well-known/agent-card.json"
+```
+
+What the platform has to allow:
+
+- **Workload routes.** Where they are disabled, the deploy fails with a 403 "Route configuration
+  is disabled on this cluster". Leave the public card off for that environment
+  (`A2A_PUBLIC_CARD=false` in the `.env` you deploy from).
+- **Anonymous discovery at the prediction gateway**, where one serves the workload
+  (`$DATAROBOT_ENDPOINT/endpoints/workloads/<workload id>/`). It refuses a call without a token on
+  its own unless its keyless discovery is on, an administrator setting
+  (`component.gateway.keylessDiscovery.enabled` on the prediction gateway, self-managed installs
+  only). The workload's routes still apply behind it.
+
+The registry (`/agentCards/`) is a separate API and always needs a token.
 
 ## Monitoring
 

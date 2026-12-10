@@ -1,9 +1,16 @@
 """End-to-end check of the JDBC plugin against a running app with a local DuckDB source.
 
-    JDBC_SOURCES='{"demo": {"display_name": "Demo", "backend": "duckdb", "url": ":memory:",
-        "seed": "tests/plugins/jdbc/seed.sql", "credentials": {"kind": "none"}, "write": {"approval": "impact"},
-        "max_rows": 500, "description": "Demo orders and customers"}}' \\
-        uv run uvicorn backend.main:app --port 8765
+With this in ``workflow.yaml``, from the repo root (the seed path is relative)::
+
+    jdbc:
+      sources:
+        - {name: demo, display_name: Demo, backend: duckdb, url: ":memory:",
+           seed: plugins/jdbc/demo.sql, credentials: {kind: none}, write: {approval: impact},
+           max_rows: 500, description: Demo orders and customers}
+
+run::
+
+    PLUGINS=jdbc uv run uvicorn backend.main:app --port 8765
     uv run python -m tests.plugins.jdbc.smoke http://localhost:8765
 
 Needs LLM Gateway access (DATAROBOT_ENDPOINT / DATAROBOT_API_TOKEN), like tests/e2e/test_agent.py.

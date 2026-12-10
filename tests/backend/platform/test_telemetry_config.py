@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
 from backend.platform import telemetry
-from tests.conftest import fake_settings
+from tests.conftest import env_settings, fake_settings
 
 
 def test_flags_off_installs_nothing(monkeypatch):
@@ -31,7 +31,7 @@ def test_env_flags(monkeypatch):
     monkeypatch.setenv("OTEL_TRACES_ENABLED", "true")
     monkeypatch.setenv("OTEL_TRACES_EXPORTER", "console")
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "True")
-    settings = fake_settings()
+    settings = env_settings()
     assert settings.otel_traces_enabled and settings.otel_traces_exporter == "console"
     assert settings.otel_capture_message_content
 
@@ -58,14 +58,14 @@ def test_entity_is_the_workload_then_the_use_case(workload_id, use_case_id, enti
 def test_use_case_settings(monkeypatch):
     # DATAROBOT_DEFAULT_USE_CASE is the infra/ stack's input, unchecked here: never the entity.
     monkeypatch.setenv("DATAROBOT_DEFAULT_USE_CASE", "picked")
-    assert fake_settings().use_case_id is None
+    assert env_settings().use_case_id is None
     monkeypatch.setenv("DATAROBOT_USE_CASE_ID", "resolved")
-    assert fake_settings().use_case_id == "resolved"
+    assert env_settings().use_case_id == "resolved"
     monkeypatch.delenv("DATAROBOT_USE_CASE_ID")
-    assert fake_settings().use_case_id is None
-    assert not fake_settings().otel_logs_enabled
+    assert env_settings().use_case_id is None
+    assert not env_settings().otel_logs_enabled
     monkeypatch.setenv("OTEL_LOGS_ENABLED", "true")
-    assert fake_settings().otel_logs_enabled
+    assert env_settings().otel_logs_enabled
 
 
 def test_resource_names_the_use_case_only_when_it_is_the_entity():
@@ -171,6 +171,11 @@ def test_otlp_and_console_together(monkeypatch):
     provider = telemetry.build_tracer_provider(settings)
     processors = provider._active_span_processor._span_processors  # private API
     assert [type(p) for p in processors] == [BatchSpanProcessor, SimpleSpanProcessor]
+    provider.shutdown()
+
+    settings = fake_settings(otel_traces_enabled=True, workload_id="w1", otel_span_processor="simple")
+    provider = telemetry.build_tracer_provider(settings)
+    assert [type(p) for p in provider._active_span_processor._span_processors] == [SimpleSpanProcessor]
     provider.shutdown()
 
     # A bad or unusable entry is skipped, not a reason to drop the others.

@@ -9,6 +9,7 @@ import os
 
 import httpx
 import pytest
+import requests
 
 from plugins.mem0 import client
 from plugins.mem0.scheduler import describe_error
@@ -72,6 +73,16 @@ async def test_search_posts_the_identity_filters_to_the_space_route():
     assert request.headers["authorization"] == f"Token {TOKEN}"
 
 
+async def test_search_sends_threshold_and_rerank_only_when_set():
+    routes = Mem0Routes()
+    gateway = await gateway_over(routes)
+    await gateway.search("color", user_id="user:a", agent_id="app", top_k=1)
+    await gateway.search("color", user_id="user:a", agent_id="app", top_k=1, threshold=0.5, rerank=True)
+    await gateway.aclose()
+    bodies = [json.loads(r.content) for r in routes.requests]
+    assert [(b.get("threshold"), b.get("rerank")) for b in bodies] == [(None, None), (0.5, True)]
+
+
 async def test_add_posts_messages_with_user_and_agent():
     routes = Mem0Routes()
     gateway = await gateway_over(routes)
@@ -126,6 +137,44 @@ async def test_constructor_ping_runs_off_the_event_loop(monkeypatch):
     await mem0.async_client.aclose()
     assert seen["thread"] is not threading.main_thread()
     assert seen["host"] == f"{ENDPOINT}/memory/{SPACE}"
+
+
+class Closable(httpx.MockTransport):
+    closed = False
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def no_wait(delay: float) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    "error", [requests.ConnectionError("refused"), requests.exceptions.SSLError("certificate verify failed")]
+)
+async def test_the_ping_retries_a_transient_failure_on_one_client_closed_only_once_it_fails(monkeypatch, error):
+    pings: list[str] = []
+
+    def answer(url: str, **kwargs) -> requests.Response:
+        pings.append(url)
+        if len(pings) == 1:
+            raise error
+        response = requests.Response()
+        response.status_code, response._content = 200, b'{"org_id": "default", "project_id": "default"}'
+        return response
+
+    monkeypatch.setattr(requests, "get", answer)
+    transport, fatal = Closable(Mem0Routes().handle), isinstance(error, requests.exceptions.SSLError)
+    build = client.build_client(
+        ENDPOINT, TOKEN, SPACE, search_transport=transport, other_transport=transport, sleep=no_wait
+    )
+    if fatal:
+        with pytest.raises(type(error)):
+            await build
+    else:
+        await build
+    assert (len(pings), transport.closed) == ((1, True) if fatal else (2, False))
 
 
 async def test_resolve_space_creates_with_the_extraction_model():
@@ -205,7 +254,7 @@ async def test_recall_gets_a_connection_while_extraction_saturates_its_pool():
                     % (len(body), body)
                 )
                 await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionError):
+        except asyncio.IncompleteReadError, ConnectionError:
             pass
         finally:
             writer.close()

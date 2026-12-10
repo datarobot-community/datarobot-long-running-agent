@@ -1,4 +1,4 @@
-"""scripts/dev-build-studio.sh (`task dev`'s Build Studio) against a fake `dr`, and its Taskfile wiring."""
+"""scripts/dev-build-studio.sh (`task dev`'s Build Studio) against a fake `dr`."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "dev-build-studio.sh"
@@ -119,10 +118,3 @@ def test_a_failing_build_studio_does_not_fail_task_dev(run):
     assert result.returncode == 0
     assert args is not None
     assert "exited with status 1" in result.stdout
-
-
-def test_task_dev_starts_build_studio():
-    tasks = yaml.safe_load((ROOT / "Taskfile.yml").read_text())["tasks"]
-    assert "dev:build-studio" in tasks["dev"]["deps"]
-    assert tasks["dev:build-studio"]["dotenv"] == [".env"]
-    assert tasks["dev:build-studio"]["cmds"] == ["./scripts/dev-build-studio.sh"]

@@ -23,20 +23,14 @@ from tests.fakes.idp import (
 )
 from tests.plugins.a2a.test_a2a_server import assert_registrable, gateway, make  # noqa: F401 - fixtures
 
-XAA_ENV = {
-    "XAA_TRUSTED_ISSUER": ISSUER,
-    "XAA_EXCHANGE_AUDIENCE": CUSTOM_AS,
-    "XAA_TOKEN_URL": f"{CUSTOM_AS}/v1/token",
-    "XAA_TOKEN_AUDIENCE": "https://agent.test/aud",
-    "XAA_SCOPES": "read_data,dr.impersonation",
+XAA = {
+    "trusted_issuer": ISSUER,
+    "exchange_audience": CUSTOM_AS,
+    "token_url": f"{CUSTOM_AS}/v1/token",
+    "token_audience": "https://agent.test/aud",
+    "scopes": ["read_data", "dr.impersonation"],
 }
 CARD = "/a2a/.well-known/agent-card.json"
-
-
-@pytest.fixture(autouse=True)
-def clean_env(monkeypatch):
-    for name in (*XAA_ENV, "XAA_CLAIM_VALIDATION", "A2A_EXTERNAL_ID", "A2A_PUBLIC_CARD", "A2A_PUBLIC_CARD_SKILLS"):
-        monkeypatch.delenv(name, raising=False)
 
 
 def served(xaa: FlowParams | None = None, external_id: str | None = None, workload_id: str | None = None) -> dict:
@@ -107,12 +101,9 @@ def test_identity_extensions():
     assert "urn:datarobot:agent:identity:internal" not in json.dumps(served(PARAMS))  # local: no workload
 
 
-async def test_served_card_from_env(make, monkeypatch):  # noqa: F811
-    for name, value in XAA_ENV.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setenv("A2A_EXTERNAL_ID", "catalog-1")
-    monkeypatch.setenv("A2A_PUBLIC_URL", "https://agents.example/a2a/")
-    card = (await make().client.get(CARD)).json()
+async def test_served_card_from_config(make):  # noqa: F811
+    a2a = {"external_id": "catalog-1", "public_url": "https://agents.example/a2a/"}
+    card = (await make(sections={"xaa": XAA, "a2a": a2a}).client.get(CARD)).json()
     assert_registrable(card)
     assert card["url"] == "https://agents.example/a2a/"
     assert card["securitySchemes"]["oauth2"]["flows"]["clientCredentials"]["tokenUrl"] == PARAMS.token_url
@@ -134,10 +125,8 @@ def with_card(make, monkeypatch):  # noqa: F811
     # An anonymous caller falls back to get_settings().default_user, which reads the environment.
     monkeypatch.setattr("backend.platform.identity.get_settings", lambda: fake_settings())
 
-    def build(**env):
-        for name, value in {**XAA_ENV, "A2A_EXTERNAL_ID": "catalog-1", **env}.items():
-            monkeypatch.setenv(name, value)
-        return make(workload_id="wl-1")
+    def build(**a2a):
+        return make(sections={"xaa": XAA, "a2a": {"external_id": "catalog-1", **a2a}}, workload_id="wl-1")
 
     return build
 
@@ -153,12 +142,20 @@ async def test_card_without_identity_is_not_found_by_default(with_card, caplog):
         with caplog.at_level(logging.INFO):
             response = await client.get(CARD)
     assert (response.status_code, response.json()) == (404, {"detail": "Not Found"})
-    assert "A2A_PUBLIC_CARD is off" in caplog.text
+    assert "a2a.public_card is off" in caplog.text
+
+
+@pytest.mark.parametrize("path", [CARD, "/.well-known/agent-card.json"])
+@pytest.mark.parametrize("headers", [{}, {"x-datarobot-user-id": ""}, {"x-datarobot-user-id": "  "}])
+async def test_no_identity_is_not_found_on_either_card_path(with_card, path, headers):
+    async with anonymous(with_card()) as client:
+        response = await client.get(path, headers=headers)
+    assert (response.status_code, response.json()) == (404, {"detail": "Not Found"})
 
 
 @pytest.mark.parametrize("skills", ["false", "true"])
 async def test_public_card_is_redacted(with_card, skills):
-    async with anonymous(with_card(A2A_PUBLIC_CARD="true", A2A_PUBLIC_CARD_SKILLS=skills)) as client:
+    async with anonymous(with_card(public_card=True, public_card_skills=skills)) as client:
         card = (await client.get(CARD)).json()
     assert_registrable(card)
     uris = {e["uri"] for e in card["capabilities"]["extensions"]}
@@ -178,7 +175,7 @@ async def test_email_header_is_not_identity_for_the_card(with_card):
 
 
 async def test_extended_card_needs_identity(with_card):
-    b = with_card(A2A_PUBLIC_CARD="true")
+    b = with_card(public_card=True)
     card = (await b.client.post("/a2a/", json=EXTENDED)).json()["result"]
     assert {e["uri"] for e in card["capabilities"]["extensions"]} >= IDENTITY_URIS and card["skills"]
     async with anonymous(b) as client:
@@ -187,11 +184,8 @@ async def test_extended_card_needs_identity(with_card):
 
 # ── the inbound audience check ──
 @pytest.fixture
-def checked(make, monkeypatch):  # noqa: F811
-    for name, value in XAA_ENV.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setenv("XAA_CLAIM_VALIDATION", "true")
-    return make()
+def checked(make):  # noqa: F811
+    return make(sections={"xaa": {**XAA, "claim_validation": True}})
 
 
 @pytest.mark.parametrize(
@@ -240,7 +234,6 @@ async def test_rejection_log_has_no_token(checked, caplog):
     assert token not in caplog.text
 
 
-def test_audience_check_needs_an_audience(make, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("XAA_CLAIM_VALIDATION", "true")
-    with pytest.raises(ValueError, match="XAA_TOKEN_AUDIENCE"):
-        make()
+def test_audience_check_needs_an_audience(make):  # noqa: F811
+    with pytest.raises(ValueError, match="claim_validation needs token_audience"):
+        make(sections={"xaa": {"trusted_issuer": ISSUER, "claim_validation": True}})

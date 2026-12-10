@@ -25,7 +25,7 @@ from backend.platform.resilience import RetryTransport
 from backend.server.factory import build_services, create_app
 from plugins.mem0 import Mem0Plugin
 from plugins.mem0 import client as mem0_client
-from tests.conftest import fake_settings
+from tests.conftest import env_settings, fake_settings
 from tests.fakes.mem0 import FakeMem0Gateway, SpaceRoutes, StubMemory
 from tests.fakes.memory import ENDPOINT, SPACE_ID
 
@@ -43,14 +43,14 @@ CHAT_KEY = "my-agent"
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
+def clean_env(monkeypatch):
     for name in MEM0_ENV:
         monkeypatch.delenv(name, raising=False)
 
 
 def collect(plugin: Mem0Plugin, memory=None, **settings) -> Extensions:
     context = PluginContext(
-        settings=fake_settings(**settings), memory=memory, telemetry=telemetry, retry_transport=RetryTransport
+        settings=fake_settings([plugin], **settings), memory=memory, telemetry=telemetry, retry_transport=RetryTransport
     )
     return Extensions.collect(create_plugin_manager([plugin]), context)
 
@@ -61,6 +61,7 @@ def test_hookimpls_match_the_specs():
 
 def test_settings_from_the_environment(monkeypatch):
     for name, value in {
+        "MEM0_SPACE_ID": "s",
         "MEM0_SPACE_KEY": "k",
         "MEM0_LLM_MODEL": "m",
         "MEM0_AGENT_ID": "agent",
@@ -70,10 +71,15 @@ def test_settings_from_the_environment(monkeypatch):
         "MEM0_EXTRACT_TIMEOUT": "12",
     }.items():
         monkeypatch.setenv(name, value)
+    c = env_settings([Mem0Plugin()]).mem0
+    assert (c.space_id, c.space_key, c.llm_model, c.agent_id) == ("s", "k", "m", "agent")
+    assert (c.top_k, c.max_chars, c.recall_timeout, c.extract_timeout) == (7, 900, 0.5, 12.0)
+
+
+def test_the_section_reaches_the_middleware():
     plugin = Mem0Plugin()
-    assert (plugin.space_key, plugin.llm_model, plugin.agent_id) == ("k", "m", "agent")
-    assert (plugin.top_k, plugin.max_chars, plugin.recall_timeout, plugin.extract_timeout) == (7, 900, 0.5, 12.0)
-    (middleware,) = collect(plugin).middleware
+    mem0 = {"agent_id": "agent", "top_k": 7, "max_chars": 900, "recall_timeout": 0.5, "extract_timeout": 12}
+    (middleware,) = collect(plugin, mem0=mem0).middleware
     assert (middleware.agent_id, middleware.top_k, middleware.max_chars, middleware.recall_timeout) == (
         "agent",
         7,
@@ -85,33 +91,24 @@ def test_settings_from_the_environment(monkeypatch):
 
 def test_defaults():
     plugin = Mem0Plugin()
-    assert plugin.llm_model == "anthropic/claude-haiku-4-5-20251001"
-    assert (plugin.top_k, plugin.max_chars, plugin.recall_timeout, plugin.extract_timeout) == (5, 2000, 1.0, 30.0)
+    c = fake_settings([plugin]).mem0
+    assert c.llm_model == "anthropic/claude-haiku-4-5-20251001"
+    assert (c.top_k, c.max_chars, c.recall_timeout, c.extract_timeout) == (5, 2000, 1.0, 30.0)
     (middleware,) = collect(plugin, memory_space_id=CHAT_KEY).middleware
     assert middleware.agent_id == CHAT_KEY  # the app's memory space
 
 
-def test_a_bad_number_fails_at_startup(monkeypatch):
-    """A malformed MEM0_* number fails at startup, naming the variable."""
-    for name, value in {
-        "MEM0_TOP_K": "five",
-        "MEM0_MAX_CHARS": "2k",
-        "MEM0_RECALL_TIMEOUT": "1s",
-        "MEM0_EXTRACT_TIMEOUT": "-3",
-    }.items():
-        monkeypatch.setenv(name, value)
-    with pytest.raises(ValueError, match="MEM0_EXTRACT_TIMEOUT must not be negative"):
-        collect(Mem0Plugin())
-    with pytest.raises(ValueError, match="MEM0_TOP_K must be an integer, got 'five'"):
-        collect(Mem0Plugin(extract_timeout=30))
+@pytest.mark.parametrize(
+    ("key", "value", "match"),
+    [("top_k", "five", "valid integer"), ("max_chars", "2k", "valid integer"), ("extract_timeout", -3, "0")],
+)
+def test_a_bad_number_fails_at_startup(key, value, match):
+    with pytest.raises(ValueError, match=rf"mem0\.{key}[\s\S]*{match}"):
+        fake_settings([Mem0Plugin()], mem0={key: value})
 
 
-def test_explicit_zero_is_not_replaced_by_the_environment(monkeypatch):
-    for name, value in {"MEM0_TOP_K": "7", "MEM0_MAX_CHARS": "900", "MEM0_RECALL_TIMEOUT": "0.5"}.items():
-        monkeypatch.setenv(name, value)
-    plugin = Mem0Plugin(top_k=0, max_chars=0, recall_timeout=0)
-    assert (plugin.top_k, plugin.max_chars, plugin.recall_timeout) == (0, 0, 0.0)
-    (middleware,) = collect(plugin).middleware
+def test_zero_is_kept():
+    (middleware,) = collect(Mem0Plugin(), mem0={"top_k": 0, "max_chars": 0, "recall_timeout": 0}).middleware
     assert (middleware.top_k, middleware.max_chars, middleware.recall_timeout) == (0, 0, 0.0)
 
 
@@ -181,6 +178,30 @@ async def test_startup_creates_a_dedicated_space_with_the_extraction_model(monke
     )
 
 
+def wire_mem0(monkeypatch, handle) -> Mem0Plugin:
+    """The plugin over its own retrying transports, each answered by ``handle`` (the ping skipped)."""
+    built = mem0_client.build_client
+    monkeypatch.setattr(mem0_client, "pools", lambda **_: (httpx.MockTransport(handle), httpx.MockTransport(handle)))
+    monkeypatch.setattr(mem0_client, "build_client", lambda *a, **k: built(*a, **k, validate=False))
+    return Mem0Plugin()
+
+
+async def test_add_retries_a_503_memory_retries_times(monkeypatch):
+    replies = [503] * 4  # one more than the default 3
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(replies.pop(0)) if replies else httpx.Response(200, json={"results": []})
+
+    plugin = wire_mem0(monkeypatch, handle)
+    memory = StubMemory(SpaceRoutes(), SPACE_ID)
+    async with collect(plugin, memory, memory_space_id=CHAT_KEY, memory_backoff_base=0, memory_retries=4).lifespan():
+        assert plugin.gateway is not None
+        await plugin.gateway.add([{"role": "user", "content": "teal"}], user_id="u", agent_id="a")
+    assert len(sent) == 5
+
+
 async def test_startup_adopts_an_existing_space_by_key(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     routes = SpaceRoutes(
@@ -193,13 +214,13 @@ async def test_startup_adopts_an_existing_space_by_key(monkeypatch, caplog):
 
 async def test_pinned_space_id_is_used_as_is(monkeypatch):
     c = Connected(monkeypatch, SpaceRoutes({"pinned": {"memorySpaceId": "pinned"}}))
-    await c.start(Mem0Plugin(space_id="pinned"))
+    await c.start(Mem0Plugin(), mem0={"space_id": "pinned"})
     assert [r[:2] for r in c.routes.requests] == [("GET", "pinned")] and c.space_id == "pinned"
 
 
 async def test_sharing_the_chat_space_works_but_warns(monkeypatch, caplog):
     c = Connected(monkeypatch)
-    await c.start(Mem0Plugin(space_id=SPACE_ID))
+    await c.start(Mem0Plugin(), mem0={"space_id": SPACE_ID})
     assert c.space_id == SPACE_ID
     assert f"Mem0: space {SPACE_ID} is the chat memory space; sharing it is unsupported" in caplog.text
 
@@ -208,13 +229,13 @@ async def test_chat_key_as_mem0_key_also_warns(monkeypatch, caplog):
     """A MEM0_SPACE_KEY that is the chat space's own key adopts the chat space (its model is left as is)."""
     routes = SpaceRoutes({"chat2": {"memorySpaceId": "chat2", "deduplicationKey": CHAT_KEY}})
     c = Connected(monkeypatch, routes, chat_space_id="chat2")
-    await c.start(Mem0Plugin(space_key=CHAT_KEY), memory_space_id=None)
+    await c.start(Mem0Plugin(), memory_space_id=None, mem0={"space_key": CHAT_KEY})
     assert c.space_id == "chat2" and "unsupported" in caplog.text
 
 
 async def test_long_space_key_is_shortened(monkeypatch):
     c = Connected(monkeypatch)
-    await c.start(Mem0Plugin(space_key="k" * 100))
+    await c.start(Mem0Plugin(), mem0={"space_key": "k" * 100})
     body = c.routes.requests[0][2]
     assert body is not None and len(body["deduplicationKey"]) == 72
 
@@ -283,10 +304,11 @@ def entitlement(value):
     ],
     ids=["entitled", "not entitled", "refused token", "odd answer", "unreachable"],
 )
-def test_preflight_turns_mem0_off_only_when_the_account_lacks_the_entitlement(reply, on, caplog):
+def test_preflight_turns_mem0_off_only_when_the_account_lacks_the_entitlement(reply, on, caplog, monkeypatch):
     """Only a ``false`` answer turns it off; when the API can't answer, Mem0 starts as it did
     before the check."""
     caplog.set_level(logging.INFO)
+    monkeypatch.setattr("backend.platform.resilience.time.sleep", lambda _: None)
     sent: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -296,22 +318,30 @@ def test_preflight_turns_mem0_off_only_when_the_account_lacks_the_entitlement(re
         return reply
 
     plugin = Mem0Plugin(entitlement_transport=httpx.MockTransport(handle))
-    services = build_services(fake_settings(), [plugin])
+    services = build_services(fake_settings([plugin]), [plugin])
     services.log_plugin_states(True)
-    ((method, url, body, auth),) = [
-        (r.method, str(r.url), json.loads(r.content), r.headers["Authorization"]) for r in sent
-    ]
+    assert len(sent) == (4 if isinstance(reply, Exception) else 1)  # a refused connect is retried
+    ((method, url, body, auth),) = {(r.method, str(r.url), r.content, r.headers["Authorization"]) for r in sent}
     assert (method, url, auth) == ("POST", f"{ENDPOINT}/entitlements/evaluate/", "Bearer t")
-    assert body == {"entitlements": [{"name": "ENABLE_AGENTIC_MEMORY_API"}]}
+    assert json.loads(body) == {"entitlements": [{"name": "ENABLE_AGENTIC_MEMORY_API"}]}
     assert bool(services.extensions.middleware) is on
-    if on:  # entitled or no answer: Mem0 starts, and nothing is logged besides its line
+    if on:  # entitled or no answer: Mem0 starts, and nothing is logged besides its line and the retries
         assert "Plugin mem0: on" in caplog.text
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING or r.name.startswith("plugins.mem0")] == []
+        logged = [r for r in caplog.records if r.levelno >= logging.WARNING or r.name.startswith("plugins.mem0")]
+        assert all(r.getMessage().startswith("Retrying POST") for r in logged)
     else:
         assert (
             "Plugin mem0: failed (Mem0 needs the ENABLE_AGENTIC_MEMORY_API entitlement, which this account lacks: "
             f"{FIX}); the app starts without it"
         ) in caplog.text
+
+
+def test_preflight_retries_a_503(monkeypatch):
+    """Through the transport it builds itself (a sync one), not a test transport."""
+    replies = [httpx.Response(503), entitlement(False)]
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda **_: httpx.MockTransport(lambda _: replies.pop(0)))
+    services = build_services(fake_settings(), [Mem0Plugin()])
+    assert replies == [] and services.extensions.middleware == []
 
 
 def test_preflight_is_skipped_with_an_injected_gateway():
@@ -400,12 +430,15 @@ def test_a_startup_failure_turns_mem0_off_and_the_app_starts(
         monkeypatch.setattr(glue, "STARTUP_TIMEOUT", 0.1)
     pings = answer_pings(monkeypatch, reply, released)
     caplog.set_level(logging.INFO)
-    plugin = Mem0Plugin(space_id=space_id, entitlement_transport=httpx.MockTransport(lambda r: entitlement(True)))
-    with TestClient(create_app(fake_settings(static_dir=str(tmp_path)), [plugin])) as client:
+    plugin = Mem0Plugin(entitlement_transport=httpx.MockTransport(lambda r: entitlement(True)))
+    settings = fake_settings([plugin], static_dir=str(tmp_path), mem0={"space_id": space_id})
+    with TestClient(create_app(settings, [plugin])) as client:
         released.set()  # startup is over: a held ping may end, and shutdown waits for its thread
         assert client.get("/health").status_code == 200
         assert plugin.gateway is None
-    lines = [r for r in caplog.records if r.levelno >= logging.WARNING or r.getMessage().startswith("Plugin mem0:")]
+    # The agent's own modules' lines aren't Mem0's.
+    ours = [r for r in caplog.records if r.name.split(".")[0] != "agent"]
+    lines = [r for r in ours if r.levelno >= logging.WARNING or r.getMessage().startswith("Plugin mem0:")]
     assert [(r.levelname, r.getMessage()) for r in lines] == [
         ("WARNING", f"Plugin mem0: failed ({reason}); the app starts without it")
     ]

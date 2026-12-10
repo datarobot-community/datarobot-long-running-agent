@@ -1,4 +1,4 @@
-"""The guardrails plugin's pieces: the shipped config, the dome adapter (verdicts, timeouts),
+"""The guardrails plugin's pieces: the shipped guards, the dome adapter (verdicts, timeouts),
 the middleware hooks with a scripted moderator, and the plugin glue (inert, disabled, built
 once, startup warm-up). Run-level behavior is in ``test_guardrails_run.py``."""
 
@@ -6,13 +6,18 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import http.client
 import json
 import logging
 import os
+import socket
+import ssl
 import subprocess
 import sys
+import urllib.error
 
 import pytest
+import yaml
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -20,7 +25,7 @@ from backend import graph
 from backend.extensions import Extensions, PluginContext, create_plugin_manager, hookimpl
 from backend.platform.checkpointer import MemoryCheckpointStore
 from backend.platform.memory import MemoryContext
-from plugins.guardrails import DEFAULT_CONFIG, GuardrailsPlugin
+from plugins.guardrails import GuardrailsPlugin
 from plugins.guardrails import moderation as moderation_module
 from plugins.guardrails.middleware import (
     TOOL_UNCHECKED,
@@ -31,30 +36,36 @@ from plugins.guardrails.middleware import (
 )
 from plugins.guardrails.moderation import BLOCKED_PROMPT, MARKER, UNCHECKED_PROMPT, Verdict, _verdict, load_config
 from tests.backend.test_loader import CONFIG, build, call, scripted
+from tests.backend.test_plugin_host import GUARDRAILS_LIBRARIES, PLUGIN_ENV, PLUGINS_DIR, REPO
 from tests.conftest import fake_settings
 from tests.fakes.guardrails import FakeModerator, config, moderator, token_guard
-from tests.plugins.test_plugin_store import GUARDRAILS_LIBRARIES, PLUGIN_ENV, PLUGINS_DIR, REPO
 
 GUARDRAILS_DIR = PLUGINS_DIR / "guardrails"
 
 
 @pytest.fixture(autouse=True)
-def _no_plugin_env(monkeypatch):
-    for name in (*PLUGIN_ENV, "MODERATION_TOOL_CONFIG"):
+def no_plugin_env(monkeypatch):
+    for name in PLUGIN_ENV:
         monkeypatch.delenv(name, raising=False)
 
 
-def context(**overrides) -> PluginContext:
-    return PluginContext(settings=fake_settings(**overrides), memory=None)
+# The guardrails section workflow.yaml ships.
+SHIPPED = yaml.safe_load((REPO / "workflow.yaml").read_text())["guardrails"]
 
 
-# ── shipped config ──
+def context(guardrails: dict | None = None, **overrides) -> PluginContext:
+    """A context whose workflow.yaml has ``guardrails`` as its section (default: the shipped one)."""
+    section = SHIPPED if guardrails is None else guardrails
+    return PluginContext(settings=fake_settings([GuardrailsPlugin()], guardrails=section, **overrides), memory=None)
+
+
+# ── shipped guards (workflow.yaml) ──
 
 
 def test_shipped_default_config_validates():
     from datarobot_dome.schema.guards import OOTBGuardSchema
 
-    cfg = load_config(DEFAULT_CONFIG)
+    cfg = load_config(SHIPPED["moderation"])
     guards = set()
     for t in cfg.targets:
         for g in t.guards:
@@ -70,7 +81,7 @@ def test_shipped_default_config_builds_offline(offline_dome):
 
     from plugins.guardrails.moderation import Moderator
 
-    cfg = load_config(DEFAULT_CONFIG)
+    cfg = load_config(SHIPPED["moderation"])
     m = Moderator(
         ModerationPipeline(LLMPipeline.from_config(cfg, endpoint="https://example.invalid", api_token="t")), cfg
     )
@@ -339,7 +350,7 @@ async def test_messages_deepagents_adds_are_not_user_prompts():
 
 
 async def test_answered_history_is_neither_evaluated_nor_rewritten():
-    """MODERATION_CONFIG turned on for a thread with history: only the new message is guarded,
+    """Guardrails turned on for a thread with history: only the new message is guarded,
     so an old message can't block the run, and the old messages stay as they are."""
     old = HumanMessage("an old message the guard would block", id="h0")
     reply = AIMessage("An old reply.", id="a0", response_metadata={"finish_reason": "stop", "model_name": "m"})
@@ -444,11 +455,21 @@ def test_the_answer_is_held_only_when_a_response_guard_could_swap_it(offline_dom
 # ── the plugin glue ──
 
 
-def test_the_shipped_config_is_the_default(monkeypatch):
-    monkeypatch.delenv("MODERATION_CONFIG", raising=False)
-    assert GuardrailsPlugin().config == str(DEFAULT_CONFIG)
-    monkeypatch.setenv("MODERATION_CONFIG", "mine.yaml")
-    assert GuardrailsPlugin().config == "mine.yaml"
+def test_without_a_section_nothing_is_moderated(caplog):
+    mine = config(token_guard("prompt"))
+    section = context({"moderation": mine}).settings.guardrails
+    assert section.moderation == mine and section.tool_moderation is None
+    off = PluginContext(settings=fake_settings([GuardrailsPlugin()]), memory=None)
+    plugin = GuardrailsPlugin()
+    assert plugin.agent_middleware(off) == [] and plugin.run_event_filters(off) == []
+    with caplog.at_level(logging.WARNING, logger="plugins.guardrails"):
+        assert plugin.app_lifespan(off) is None
+    assert "nothing is moderated" in caplog.text
+
+
+def test_an_unknown_guardrails_key_fails():
+    with pytest.raises(ValueError, match="moderation_config"):
+        context({"moderation_config": "mine.yaml"})
 
 
 def test_plugin_builds_pipeline_once_with_the_service_token(offline_dome, monkeypatch):
@@ -464,20 +485,63 @@ def test_plugin_builds_pipeline_once_with_the_service_token(offline_dome, monkey
         classmethod(lambda cls, *a, **k: built.append(k) or real(cls, *a, **k)),
     )
     ctx = context(datarobot_endpoint="https://dr.example.invalid/api/v2", datarobot_api_token="service-token")
-    plugin = GuardrailsPlugin(config=str(DEFAULT_CONFIG))
+    plugin = GuardrailsPlugin()
     (mw,) = plugin.agent_middleware(ctx)
     assert isinstance(mw, GuardrailsMiddleware) and mw.name == "Guardrails"
     assert plugin.app_lifespan(ctx) is not None
     plugin.agent_middleware(ctx)
-    assert checks == [("https://dr.example.invalid/api/v2", "service-token")]
-    assert len(built) == 1 and built[0]["model_dir"] == str(GUARDRAILS_DIR)
+    assert checks == []  # local token-count guards skip the live credential check
+    assert built == [{"endpoint": "https://dr.example.invalid/api/v2", "api_token": "service-token"}]
 
 
-def test_bad_config_fails_at_startup(offline_dome, tmp_path):
-    bad = tmp_path / "moderation_config.yaml"
-    bad.write_text("timeout_sec: 1\nguards: []\n")  # timeout_sec must be > 1
-    with pytest.raises(ValueError):
-        GuardrailsPlugin(config=str(bad)).agent_middleware(context())
+@pytest.mark.parametrize(("key", "stage"), [("moderation", "moderator"), ("tool_moderation", "tool_moderator")])
+def test_bad_config_fails_at_startup(offline_dome, key, stage):
+    bad = {key: {"timeout_sec": 1, "guards": []}}  # timeout_sec must be > 1
+    with pytest.raises(ValueError, match="timeout_sec"):
+        getattr(GuardrailsPlugin(), stage)(context(bad))
+
+
+@pytest.mark.parametrize(
+    ("reply", "tries"),
+    [
+        (503, 2),
+        (urllib.error.URLError(ConnectionRefusedError(61, "refused")), 2),
+        (urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided")), 2),
+        (http.client.RemoteDisconnected("closed"), 2),
+        (500, 1),
+        (urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed")), 1),
+    ],
+    ids=["503", "refused", "dns", "dropped", "500", "certificate"],
+)
+def test_the_startup_check_retries_only_a_transient_failure(monkeypatch, reply, tries):
+    """The dome's real credential check, with ``urlopen`` failing once with ``reply`` (a status or an
+    exception), then answering 200."""
+    import contextlib
+    import urllib.request
+
+    import datarobot_dome.api as dome
+
+    checked: list[str] = []
+
+    def urlopen(request, **kwargs):
+        checked.append(request.full_url)
+        if len(checked) > 1:
+            return contextlib.nullcontext()
+        if isinstance(reply, Exception):
+            raise reply
+        raise urllib.error.HTTPError(request.full_url, reply, "error", {}, None)
+
+    def from_config(cls, config, model_dir=None, *, endpoint, api_token):
+        dome._verify_datarobot_credentials(endpoint, api_token)
+        return object()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(dome.ModerationPipeline, "from_config", classmethod(from_config))
+    with contextlib.nullcontext() if tries == 2 else pytest.raises(RuntimeError):
+        moderation_module.build_moderator(
+            SHIPPED["moderation"], endpoint="https://dr.example.invalid/api/v2", api_token="t", sleep=lambda _: None
+        )
+    assert len(checked) == tries
 
 
 async def test_lifespan_logs_guards_and_warms_the_token_counter(offline_dome, monkeypatch, caplog):
@@ -515,9 +579,8 @@ import json, sys
 import backend.server.factory
 backend.server.factory.create_app = lambda settings, plugins: None
 import backend.main
-from backend.config import Settings
 from backend.extensions import Extensions, PluginContext, create_plugin_manager
-ext = Extensions.collect(create_plugin_manager(backend.main.plugins), PluginContext(settings=Settings(), memory=None))
+ext = Extensions.collect(create_plugin_manager(backend.main.plugins), PluginContext(settings=backend.main.settings, memory=None))
 print(json.dumps({{"empty": ext.middleware == [] and ext.lifespans == [], "loaded": [m for m in {GUARDRAILS_LIBRARIES!r} if m in sys.modules]}}))
 """
     env = {k: v for k, v in os.environ.items() if k not in (*PLUGIN_ENV, "PLUGINS")}
@@ -571,7 +634,7 @@ def test_guardrails_middleware_comes_after_other_plugins_middleware(monkeypatch)
     monkeypatch.setattr(graph, "build_parts", lambda *a: seen.update(middleware=(p := real(*a)).middleware) or p)
     ext = Extensions.collect(
         create_plugin_manager([_OtherPlugin(), GuardrailsPlugin(moderator=FakeModerator())]),
-        PluginContext(settings=fake_settings(), memory=None),
+        context(),
     )
     build(monkeypatch, scripted(), extensions=ext)
     names = [m.name for m in seen["middleware"]]
@@ -702,28 +765,34 @@ def test_tool_config_turns_on_the_middleware_alone_or_with_the_prompt_config(off
     import datarobot_dome.api
 
     monkeypatch.setattr(datarobot_dome.api, "_verify_datarobot_credentials", lambda *a: None)
-    (alone,) = GuardrailsPlugin(config="", tool_config=str(DEFAULT_CONFIG)).agent_middleware(context())
+    tools = {"tool_moderation": config(token_guard("prompt", name="Tool Injection"))}
+    (alone,) = GuardrailsPlugin(moderator=False).agent_middleware(context(tools))
     assert alone.moderator is None and alone.tool_moderator is not None
-    monkeypatch.setenv("MODERATION_TOOL_CONFIG", str(DEFAULT_CONFIG))
-    monkeypatch.setenv("MODERATION_CONFIG", str(DEFAULT_CONFIG))
     plugin = GuardrailsPlugin()
-    (both,) = plugin.agent_middleware(context())
+    (both,) = plugin.agent_middleware(context({**SHIPPED, **tools}))
     assert both.moderator is not None and both.tool_moderator is not None and both.moderator is not both.tool_moderator
-    assert plugin.app_lifespan(context()) is not None
+    assert plugin.app_lifespan(context({**SHIPPED, **tools})) is not None
 
 
 def test_without_tool_config_no_second_pipeline_is_built(offline_dome, monkeypatch):
     import datarobot_dome.api
 
     built = []
-    monkeypatch.setattr(datarobot_dome.api, "_verify_datarobot_credentials", lambda *a: built.append(a))
-    (mw,) = GuardrailsPlugin(config=str(DEFAULT_CONFIG)).agent_middleware(context())
+    real = datarobot_dome.api.ModerationPipeline.from_config.__func__
+    monkeypatch.setattr(
+        datarobot_dome.api.ModerationPipeline,
+        "from_config",
+        classmethod(lambda cls, *a, **k: built.append(k) or real(cls, *a, **k)),
+    )
+    (mw,) = GuardrailsPlugin().agent_middleware(context())
     assert mw.tool_moderator is None and len(built) == 1
 
 
 async def test_lifespan_logs_the_tool_stage(offline_dome, caplog):
     caplog.set_level(logging.INFO)
-    plugin = GuardrailsPlugin(config="", tool_moderator=moderator(config(token_guard("prompt", name="Tool Injection"))))
+    plugin = GuardrailsPlugin(
+        moderator=False, tool_moderator=moderator(config(token_guard("prompt", name="Tool Injection")))
+    )
     async with plugin.app_lifespan(context()):
         pass
     assert "Guardrails: off; tool outputs: prompt guards [Tool Injection]" in caplog.text
@@ -828,4 +897,4 @@ def test_the_threshold_is_set_only_when_every_enforcing_response_guard_has_one(o
 def test_the_filter_is_on_only_when_a_response_guard_could_swap_the_answer():
     assert GuardrailsPlugin(moderator=FakeModerator()).run_event_filters(context())
     assert not GuardrailsPlugin(moderator=FakeModerator(holds_response=False)).run_event_filters(context())
-    assert not GuardrailsPlugin(config="", tool_moderator=FakeModerator()).run_event_filters(context())
+    assert not GuardrailsPlugin(moderator=False, tool_moderator=FakeModerator()).run_event_filters(context())

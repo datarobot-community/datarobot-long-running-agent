@@ -10,8 +10,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from backend.extensions import hookimpl
 from backend.platform.doc_store import MemoryDocStore
 from backend.server.factory import build_services
@@ -98,34 +96,23 @@ def test_base_imports_no_plugin():
 
 
 def _import_main(monkeypatch):
-    """The real ``backend.main`` (create_app and get_settings stubbed): its ``plugins`` are the
+    """The real ``backend.main`` (create_app and load_settings stubbed): its ``plugins`` are the
     ones ``PLUGINS`` names, loaded as production loads them."""
     import importlib
 
-    import backend.config
+    import backend.extensions
     import backend.server.factory
 
     monkeypatch.setattr(backend.server.factory, "create_app", lambda settings, plugins: None)
-    monkeypatch.setattr(backend.config, "get_settings", lambda: fake_settings())
+    monkeypatch.setattr(backend.extensions, "load_settings", lambda plugins: fake_settings())
     monkeypatch.delitem(sys.modules, "backend.main", raising=False)
     main = importlib.import_module("backend.main")
     monkeypatch.delitem(sys.modules, "backend.main")
     return main
 
 
-# Every plugin's settings; tests unset them so each starts from the defaults.
-PLUGIN_ENV = (
-    "OAUTH_PROVIDERS",
-    "OAUTH_EXAMPLE_TOOLS",
-    "MCP_SERVERS",
-    "GLOBAL_MCP_URL",
-    "JDBC_SOURCES",
-    "MODERATION_CONFIG",
-    "MODERATION_TOOL_CONFIG",
-    "A2A_AGENTS",
-    "REPOS_ALLOWED",
-    "RUN_LIMITS",
-)
+# Plugin settings read from env; tests unset them so each starts from the defaults.
+PLUGIN_ENV = ("OAUTH_EXAMPLE_TOOLS", "GLOBAL_MCP_URL")
 
 
 def test_main_loads_no_plugins_by_default(monkeypatch):
@@ -135,25 +122,10 @@ def test_main_loads_no_plugins_by_default(monkeypatch):
     assert _import_main(monkeypatch).plugins == []
 
 
-@pytest.mark.parametrize(
-    ("name", "setting"),
-    [("mcp", "MCP_SERVERS"), ("jdbc", "JDBC_SOURCES"), ("oauth", "OAUTH_PROVIDERS"), ("git_repos", "REPOS_ALLOWED")],
-)
-def test_a_listed_plugin_without_its_setting_fails_at_startup(monkeypatch, name, setting):
-    from backend.extensions import PluginLoadError, load_plugins
-
-    for env in PLUGIN_ENV:
-        monkeypatch.delenv(env, raising=False)
-    with pytest.raises(PluginLoadError, match=f"{name} needs {setting}"):
-        load_plugins([name])
-
-
-def test_main_loads_the_plugins_named_in_plugins(monkeypatch):
+def test_main_loads_the_plugins_named_in_plugins(monkeypatch, extras_installed):
     """backend.main loads what PLUGINS names, in that order."""
     from backend.extensions import plugin_name
 
-    monkeypatch.setenv("MCP_SERVERS", "global")
-    monkeypatch.setenv("OAUTH_PROVIDERS", "github=gh")
     monkeypatch.setenv("PLUGINS", "mcp,oauth")
     assert [plugin_name(p) for p in _import_main(monkeypatch).plugins] == ["mcp", "oauth"]
 
@@ -201,9 +173,8 @@ import json, sys
 import backend.server.factory
 backend.server.factory.create_app = lambda settings, plugins: None
 import backend.main
-from backend.config import Settings
 from backend.extensions import Extensions, PluginContext, create_plugin_manager, preflight
-pm, context = create_plugin_manager(backend.main.plugins), PluginContext(settings=Settings(), memory=None)
+pm, context = create_plugin_manager(backend.main.plugins), PluginContext(settings=backend.main.settings, memory=None)
 failed = preflight(pm, context)
 ext = Extensions.collect(pm, context)
 paths = [r.path for router in ext.routers for r in router.routes]

@@ -90,18 +90,22 @@ class FakeAsyncOAuth:
 
 
 class FakeGitHub:
-    """``GET /user/repos``: 200 for a token in ``valid`` (default: any issued token not in
-    ``rejected``), 401 otherwise."""
+    """``GET /user/repos``: 503 for the first ``unavailable`` requests, then 200 for a token in
+    ``valid`` (default: any issued token not in ``rejected``), 401 otherwise."""
 
     def __init__(self, oauth: FakeAsyncOAuth) -> None:
         self.oauth = oauth
         self.rejected: set[str] = set()
         self.reject_all = False
+        self.unavailable = 0
         self.calls = 0
         self.transport = httpx.MockTransport(self.handle)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.calls += 1
+        if self.unavailable:
+            self.unavailable -= 1
+            return httpx.Response(503, json={"message": "Service unavailable"})
         token = request.headers.get("authorization", "").removeprefix("Bearer ")
         if self.reject_all or token in self.rejected or token not in self.oauth.issued:
             return httpx.Response(401, json={"message": "Bad credentials"})
@@ -208,8 +212,9 @@ def tool_messages(events: list[dict]) -> list[dict]:
 
 @pytest.fixture(name="oauth_app")
 async def oauth_app_fixture(fake, monkeypatch, tmp_path):
-    """``make(**settings)`` builds the app with ``OAuthPlugin`` (fake AsyncOAuth and GitHub), plus
-    any ``extra_plugins`` after it."""
+    """``make(oauth, **settings)`` builds the app with ``OAuthPlugin`` (fake AsyncOAuth and GitHub),
+    plus any ``extra_plugins`` after it. ``oauth``: keys added to the ``oauth`` section, whose
+    provider is the fake GitHub; ``sections`` are other workflow.yaml sections."""
     from plugins.oauth import OAuthPlugin
 
     gateway = FakeGateway()
@@ -217,21 +222,20 @@ async def oauth_app_fixture(fake, monkeypatch, tmp_path):
     monkeypatch.setattr("datarobot.auth.datarobot.oauth.AsyncOAuth", FakeAsyncOAuth)
     built: list[OAuthApp] = []
 
-    def make(plugin_kwargs: dict | None = None, extra_plugins: tuple = (), **overrides: Any) -> OAuthApp:
-        settings = {
-            **FAST,
-            "agent_profile": "bare",
-            "static_dir": str(tmp_path),
-            "oauth_providers": f"github={PROVIDER_ID}",
-        }
+    def make(
+        oauth: dict | None = None, extra_plugins: tuple = (), sections: dict | None = None, **overrides: Any
+    ) -> OAuthApp:
+        settings = {**FAST, "agent_profile": "bare", "static_dir": str(tmp_path)}
+        sections = {"oauth": {"providers": {"github": {"id": PROVIDER_ID}}, **(oauth or {})}, **(sections or {})}
         holder: dict[str, FakeGitHub] = {}
 
         class LazyTransport(httpx.AsyncBaseTransport):  # the component exists only once the app is built
             async def handle_async_request(self, request):
                 return holder["github"].transport.handle_request(request)
 
-        plugin = OAuthPlugin(**{"github_transport": LazyTransport(), **(plugin_kwargs or {})})
-        app = create_app(fake_settings(**{**settings, **overrides}), [plugin, *extra_plugins])
+        plugin = OAuthPlugin(github_transport=LazyTransport())
+        plugins = [plugin, *extra_plugins]
+        app = create_app(fake_settings(plugins, **{**settings, **overrides, **sections}), plugins)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app.example")
         platform = app.state.services.runner.credentials.resolver("platform_oauth")
         holder["github"] = FakeGitHub(platform.component) if platform else FakeGitHub(FakeAsyncOAuth())

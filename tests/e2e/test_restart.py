@@ -1,7 +1,7 @@
 """Resume after a restart: a run paused for approval is approved on a new backend process, which
 has only the thread's checkpoint log in the Memory Service to resume from.
 
-Starts its own backend, ``backend.main:app`` with the env ``task smoke`` loads, and kills it at the
+Starts its own backend, ``backend.main:app`` with the env ``task e2e`` loads, and kills it at the
 approval. Skipped unless ``E2E_URL`` is a local backend: a deployed one can't be restarted from here.
 """
 

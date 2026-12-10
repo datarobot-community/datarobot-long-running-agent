@@ -18,6 +18,11 @@ from .interrupts import InterruptHandler
 
 logger = logging.getLogger(__name__)
 
+# The base class fills each run's config with ``ensure_config``, which writes LangGraph's default
+# recursion_limit (25) and so overrides the graph's own (deepagents sets 9,999). Every plugin
+# hook is a graph step, so 25 runs out after a few tool calls. run_limits is the real ceiling.
+RECURSION_LIMIT = 9_999
+
 
 class AgentAdapter(LangGraphAgent):
     """``LangGraphAgent`` that maps interrupts through ``InterruptHandler``s, passes a
@@ -29,6 +34,7 @@ class AgentAdapter(LangGraphAgent):
     """
 
     def __init__(self, *args: Any, interrupt_handlers: list[InterruptHandler] | None = None, **kwargs: Any) -> None:
+        kwargs["config"] = {"recursion_limit": RECURSION_LIMIT, **(kwargs.get("config") or {})}
         super().__init__(*args, **kwargs)
         self.interrupt_handlers = list(interrupt_handlers or [])
         self.run_context: RunContext | None = None

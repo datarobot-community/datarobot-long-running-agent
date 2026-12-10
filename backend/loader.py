@@ -169,7 +169,7 @@ class ReadOnlyRoute(BackendProtocol):
             return target
         try:
             runtime: Runtime[Any] | None = get_runtime()
-        except (RuntimeError, KeyError):
+        except RuntimeError, KeyError:
             runtime = None
         try:
             resolved = target(runtime)

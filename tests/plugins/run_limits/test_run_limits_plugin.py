@@ -1,18 +1,19 @@
-"""RUN_LIMITS parsing and the plugin's defaults; the reducer."""
+"""The run_limits section and the plugin's defaults; the reducer."""
 
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from core.hooks import PluginContext
-from plugins.run_limits import Limits, RunLimitsPlugin, parse
+from plugins.run_limits import Limits, RunLimitsPlugin
 from plugins.run_limits.middleware import merge, reached, stopped_reply
+from tests.conftest import fake_settings
 
 
-@pytest.mark.parametrize("raw", [None, "", "  "])
-def test_unset_uses_the_defaults(raw):
+def test_no_section_uses_the_defaults():
     assert (
-        parse(raw)
+        fake_settings([RunLimitsPlugin()]).run_limits
         == Limits()
         == Limits(
             tokens=1_000_000,
@@ -26,31 +27,28 @@ def test_unset_uses_the_defaults(raw):
 
 
 def test_overrides_keep_the_other_defaults():
-    assert parse(" tokens=500000 , minutes=2.5") == Limits(tokens=500_000, minutes=2.5)
+    assert Limits.model_validate({"tokens": 500000, "minutes": 2.5}) == Limits(tokens=500_000, minutes=2.5)
 
 
 @pytest.mark.parametrize(
-    "raw, message",
+    "section, message",
     [
-        ("budget=5", "unknown entry 'budget=5'"),
-        ("tokens", "unknown entry 'tokens'"),
-        ("tokens=lots", "tokens must be an integer"),
-        ("tokens=1.5", "tokens must be an integer"),
-        ("minutes=soon", "minutes must be a number"),
-        ("model_calls=0", "model_calls must be positive"),
+        ({"budget": 5}, "budget"),
+        ({"tokens": "lots"}, "tokens"),
+        ({"tokens": 1.5}, "tokens"),
+        ({"minutes": "soon"}, "minutes"),
+        ({"model_calls": 0}, "model_calls"),
     ],
 )
-def test_a_bad_value_fails_at_startup(raw, message, monkeypatch):
-    with pytest.raises(ValueError, match=message):
-        parse(raw)
-    monkeypatch.setenv("RUN_LIMITS", raw)
-    with pytest.raises(ValueError, match=message):
-        RunLimitsPlugin()
+def test_a_bad_value_fails_at_startup(section, message):
+    with pytest.raises(ValidationError, match=message):
+        fake_settings([RunLimitsPlugin()], run_limits=section)
 
 
-def test_the_plugin_contributes_one_middleware(monkeypatch):
-    monkeypatch.setenv("RUN_LIMITS", "tool_calls=7")
-    (middleware,) = RunLimitsPlugin().agent_middleware(context=PluginContext(settings=None, memory=None))
+def test_the_plugin_contributes_one_middleware():
+    plugin = RunLimitsPlugin()
+    context = PluginContext(settings=fake_settings([plugin], run_limits={"tool_calls": 7}), memory=None)
+    (middleware,) = plugin.agent_middleware(context=context)
     assert middleware.limits == Limits(tool_calls=7)
 
 

@@ -52,6 +52,8 @@ docs/
 **Reference**
 
 - [Configuration](reference/configuration.md): every setting.
+- [workflow.yaml](reference/workflow-yaml.md): the file, how env overrides it, and how it maps from NAT.
 - [Telemetry](reference/telemetry.md): metrics, traces, logs.
 - [Chat completions](reference/chat-completions.md): the OpenAI-compatible endpoint.
+- [DataRobot API contract](reference/api-contract.md): the DataRobot APIs and flags the template needs, and how `dr start` checks them.
 - [Limitations](reference/limitations.md).

@@ -4,8 +4,8 @@
  *
  * - Skill commands come from the server (`window.__APP_CONFIG__.commands.skills`). They are
  *   sent as typed; the server pins the skill (`backend/loader.py`).
- * - Built-ins and plugin commands run in the browser and are never sent. `SLASH_BUILTINS`
- *   (server env, passed through `__APP_CONFIG__.commands.builtins`) picks which built-ins
+ * - Built-ins and plugin commands run in the browser and are never sent. `slash_builtins` in
+ *   workflow.yaml (passed through `__APP_CONFIG__.commands.builtins`) picks which built-ins
  *   are on.
  * - Precedence: built-ins, then plugin commands, then skills. A name (or alias) taken by an
  *   earlier source hides the later command; the server already drops skills shadowed by a

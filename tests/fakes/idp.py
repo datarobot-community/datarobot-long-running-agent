@@ -33,11 +33,20 @@ KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 JWK = {**json.loads(RSAAlgorithm.to_jwk(KEY)), "kid": "kid-1"}
 
 
-def use_agent_key(monkeypatch, impl: str = "http") -> None:
-    """The agent's key in the env, with the ``http`` exchange, which ``FakeIdP`` serves."""
-    monkeypatch.setenv("XAA_TOKEN_EXCHANGE_IMPL", impl)
+# The xaa section (workflow.yaml) the fakes serve: the agent's org and the ``http`` exchange.
+XAA_SECTION = {"trusted_issuer": ISSUER, "token_exchange_impl": "http"}
+
+
+# The agent's key as settings (``fake_settings(**AGENT_KEY, xaa=XAA_SECTION)``).
+AGENT_KEY = {
+    "idp_agent_id": PRINCIPAL,
+    "idp_agent_private_key_jwk": base64.b64encode(json.dumps(JWK).encode()).decode(),
+}
+
+
+def use_agent_key(monkeypatch) -> None:
+    """``AGENT_KEY`` in env, for settings read from env (``tests.conftest.env_settings``)."""
     monkeypatch.setenv("IDP_AGENT_ID", PRINCIPAL)
-    monkeypatch.setenv("XAA_TRUSTED_ISSUER", ISSUER)
     monkeypatch.setenv("IDP_AGENT_PRIVATE_KEY_JWK", base64.b64encode(json.dumps(JWK).encode()).decode())
 
 

@@ -5,7 +5,7 @@ Each fake model response reports 8 tokens (tests/fakes/gateway.py)."""
 from __future__ import annotations
 
 from backend.platform.threads import thread_key
-from plugins.run_limits import Limits, RunLimitsPlugin
+from plugins.run_limits import RunLimitsPlugin
 from plugins.run_limits import middleware as run_limits_middleware
 from tests.fakes.gateway import ok, tool_call
 from tests.fakes.runner_rig import CALLER, Rig, run
@@ -16,7 +16,7 @@ APPROVE = {"status": "resolved", "payload": {"approved": True}}
 
 
 def services(rig: Rig, **limits):
-    return rig.services((RunLimitsPlugin(Limits(**limits)),))
+    return rig.services((RunLimitsPlugin(),), run_limits=limits)
 
 
 async def counters(services, thread: str) -> dict:

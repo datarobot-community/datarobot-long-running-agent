@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from backend.extensions import hookimpl
 from backend.platform.threads import thread_key
-from plugins.run_limits import Limits, RunLimitsPlugin
+from plugins.run_limits import RunLimitsPlugin
 from tests.fakes.gateway import ok, tool_call, tool_calls
 from tests.fakes.runner_rig import CALLER, run
 from tests.plugins.run_limits.test_run_limits_run import APPROVE, SEND, TIME, counters, services
@@ -86,7 +86,7 @@ class Forker:
 
 
 async def test_a_forked_subagent_is_counted_once(rig):
-    s = rig.services((RunLimitsPlugin(Limits()), Forker()))
+    s = rig.services((RunLimitsPlugin(), Forker()))
     fork = tool_call("task", {"description": "Find the time", "subagent_type": "forker"}, "call_task")
     rig.gateway.script(fork, ok("It is noon"), ok("Noon"))
     await run(s, "t1", "What time is it?")

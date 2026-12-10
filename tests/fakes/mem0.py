@@ -36,13 +36,31 @@ class FakeMem0Gateway:
         if op in self.fail:
             raise self.fail[op]
 
-    async def search(self, query: str, *, user_id: str, agent_id: str, top_k: int) -> list[dict[str, Any]]:
+    async def search(
+        self,
+        query: str,
+        *,
+        user_id: str,
+        agent_id: str,
+        top_k: int,
+        threshold: float | None = None,
+        rerank: bool = False,
+    ) -> list[dict[str, Any]]:
         self.searches.append({"query": query, "filters": {"user_id": user_id, "agent_id": agent_id}, "top_k": top_k})
         await self._maybe("search")
         words = {w.strip("?.,!").lower() for w in query.split() if len(w) > 3}
         facts = self.memories.get((user_id, agent_id), [])
-        hits = [f for f in facts if words & {w.strip("?.,!").lower() for w in f.split()}] or facts
-        return [{"id": uuid.uuid4().hex, "memory": f, "score": 0.9} for f in hits[:top_k]]
+        # A fact sharing a word with the query scores 0.9, any other 0.1: like mem0, the nearest
+        # facts come back however far they are, unless a threshold drops them.
+        scored = sorted(
+            ((0.9 if words & {w.strip("?.,!").lower() for w in f.split()} else 0.1, f) for f in facts),
+            key=lambda x: -x[0],
+        )
+        return [
+            {"id": uuid.uuid4().hex, "memory": f, "score": score}
+            for score, f in scored[:top_k]
+            if threshold is None or score >= threshold
+        ]
 
     async def add(self, messages: list[dict[str, str]], *, user_id: str, agent_id: str) -> None:
         self.adds.append({"messages": messages, "user_id": user_id, "agent_id": agent_id})

@@ -1,16 +1,14 @@
-"""The DuckDB backend and the catalog SQL against a seeded database (tests/plugins/jdbc/seed.sql)."""
+"""The DuckDB backend and the catalog SQL against a seeded database (plugins/jdbc/demo.sql)."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from plugins.jdbc import catalog
+from plugins.jdbc import DEMO_SEED, catalog
 from plugins.jdbc.backends import DuckDbBackend, JdbcError
 from plugins.jdbc.sources import Connection
 
-SEED = (Path(__file__).with_name("seed.sql")).read_text()
+SEED = DEMO_SEED.read_text()
 CONN = Connection("demo", ":memory:")
 
 

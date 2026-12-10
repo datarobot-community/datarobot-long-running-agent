@@ -3,7 +3,8 @@ headers of every request, for running the MCP plugin end to end without DataRobo
 
     MOCK_SESSION_SECRET_KEY=<the app's SESSION_SECRET_KEY> uv run uvicorn tests.plugins.mcp.mock_server:app --port 8767
 
-Then run the app with ``MCP_SERVERS=stub=http://localhost:8767/mcp SESSION_SECRET_KEY=<same>``.
+Then run the app with ``SESSION_SECRET_KEY=<same>`` and the stub in workflow.yaml's ``mcp.servers``
+(plugins/mcp/README.md, "Local check").
 
 Tools (drtools ``predictive/data.py`` signatures): ``catalog_list_datastores``,
 ``catalog_browse_datastore`` and ``catalog_query_datastore``. Queries against ``ds-nocred``

@@ -1,4 +1,4 @@
-"""DataRobot's agent card registry, for ``A2A_AGENTS[].registry``: caller-first lookups, the
+"""DataRobot's agent card registry, for ``a2a.agents.<name>.registry``: caller-first lookups, the
 soft and hard TTLs, the cooldowns, the store copy and the background refresh. What each does:
 ``plugins/a2a/README.md#registry``."""
 
@@ -12,15 +12,19 @@ import random
 import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from core.proxies import RetryTransportFactory, transports
 from core.storage import APP_SCOPE
+
+if TYPE_CHECKING:
+    from .config import Config
 
 logger = logging.getLogger(__name__)
 
-# A2A_AGENTS[].registry keys -> (the registry's query parameter, the id field on an entry).
+# a2a.agents.<name>.registry keys (config.RegistryRef) -> (the registry's query parameter, the id field on an entry).
 REGISTRY_IDS = {
     "workload_id": ("workloadIds", "workloadId"),
     "external_id": ("externalIds", "externalId"),
@@ -36,22 +40,11 @@ MAX_IDS = 20  # ids the registry takes in one parameter
 PAGE_SIZE = 100  # the registry's largest page
 MAX_PAGES = 100  # stops a ``next`` link that never ends
 
-Key = tuple[str, str]  # (A2A_AGENTS registry key, id), e.g. ("workload_id", "wl-1")
+Key = tuple[str, str]  # (a2a.agents.<name>.registry key, id), e.g. ("workload_id", "wl-1")
 
 
 class RegistryError(RuntimeError):
     """The registry lookup failed. The text never carries a token."""
-
-
-def _seconds(name: str, default: float) -> float:
-    raw = os.getenv(name, "").strip()
-    try:
-        value = float(raw) if raw else default
-    except ValueError:
-        raise ValueError(f"{name} must be a number of seconds, got {raw!r}") from None
-    if value < 0:
-        raise ValueError(f"{name} must be 0 or more, got {raw!r}")
-    return value
 
 
 @dataclass(frozen=True)
@@ -63,26 +56,21 @@ class RegistrySettings:
     timeout: float = 30.0
 
     @classmethod
-    def from_env(cls, endpoint: str | None, token: str | None) -> RegistrySettings:
-        """``AGENT_CARD_REGISTRY_*``, the same names and defaults as v1. ``prefer_enclave`` uses
+    def from_config(cls, config: Config, endpoint: str | None, token: str | None) -> RegistrySettings:
+        """From the ``a2a.registry_*`` keys. ``prefer_enclave`` uses
         ``https://$DR_WORKLOAD_EXTERNAL_URL_HOST/api/v2`` when that and its prefix are set."""
         base = endpoint or ""
-        source = os.getenv("AGENT_CARD_REGISTRY_SOURCE", "datarobot_endpoint").strip()
-        if source not in ("datarobot_endpoint", "prefer_enclave"):
-            raise ValueError(f"AGENT_CARD_REGISTRY_SOURCE must be datarobot_endpoint or prefer_enclave, got {source!r}")
         host = os.getenv("DR_WORKLOAD_EXTERNAL_URL_HOST", "").strip()
-        if source == "prefer_enclave" and host and os.getenv("DR_WORKLOAD_EXTERNAL_URL_PREFIX", "").strip():
+        if (
+            config.registry_source == "prefer_enclave"
+            and host
+            and os.getenv("DR_WORKLOAD_EXTERNAL_URL_PREFIX", "").strip()
+        ):
             base = f"https://{host.removeprefix('https://').rstrip('/')}/api/v2"
-        path = os.getenv("AGENT_CARD_REGISTRY_PATH", "/agentCards/").strip()
-        if not path or "://" in path or path.lstrip("/").startswith("api/v2"):
-            raise ValueError(f"AGENT_CARD_REGISTRY_PATH must be a path under /api/v2, got {path!r}")
-        hard = _seconds("AGENT_CARD_REGISTRY_CACHE_TTL", 24 * 3600.0)
-        soft = _seconds("AGENT_CARD_REGISTRY_SOFT_CACHE_TTL", hard) if hard else 0.0
-        if soft > hard:
-            raise ValueError("AGENT_CARD_REGISTRY_SOFT_CACHE_TTL can't exceed AGENT_CARD_REGISTRY_CACHE_TTL")
-        url = f"{base.rstrip('/')}/{path.lstrip('/')}" if base else ""
-        timeout = _seconds("AGENT_CARD_REGISTRY_TIMEOUT", 30.0) or 30.0
-        return cls(url, token, hard, soft, timeout)
+        url = f"{base.rstrip('/')}/{config.registry_path.lstrip('/')}" if base else ""
+        hard = config.registry_cache_ttl
+        soft = (hard if config.registry_soft_cache_ttl is None else config.registry_soft_cache_ttl) if hard else 0.0
+        return cls(url, token, hard, soft, config.registry_timeout)
 
 
 class Registry:
@@ -192,12 +180,17 @@ class Registry:
             yield {REGISTRY_IDS[kind][0]: ",".join(ids[i : i + MAX_IDS]), "limit": str(PAGE_SIZE)}
 
     def fetch_sync(
-        self, keys: list[Key], *, transport: httpx.BaseTransport | None = None
+        self,
+        keys: list[Key],
+        *,
+        transport: httpx.BaseTransport | None = None,
+        retry_transport: RetryTransportFactory | None = None,
     ) -> dict[Key, dict[str, Any] | Exception]:
         """The startup fetch, with the app token: each key's raw card, or why it has none. It
-        fills the cache. A failed request raises."""
+        fills the cache. A failed request raises. ``retry_transport`` wraps the transport."""
         headers, found = self._headers(None), {}
-        with httpx.Client(transport=transport, timeout=self.settings.timeout) as client:
+        routes = transports(retry_transport, test_transport=transport, sync=True)
+        with httpx.Client(**routes, timeout=self.settings.timeout) as client:
             for kind, ids in _by_kind(keys).items():
                 entries: list[Any] = []
                 for params in self._requests(kind, ids):

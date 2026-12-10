@@ -3,15 +3,14 @@ the derived COUNTs run against the seeded DuckDB database."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
+from plugins.jdbc import DEMO_SEED
 from plugins.jdbc.backends import DuckDbBackend
 from plugins.jdbc.impact import estimate, read_only
 from plugins.jdbc.sources import Connection
 
-SEED = (Path(__file__).with_name("seed.sql")).read_text()
+SEED = DEMO_SEED.read_text()
 CONN = Connection("demo", ":memory:")
 
 

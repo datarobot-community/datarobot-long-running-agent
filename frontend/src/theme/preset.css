@@ -93,8 +93,6 @@
     font-family: var(--font-sans);
   } * {
     border-color: var(--border);
-    /* TODO do we ned this? */
-    /* @apply border-border outline-ring/50; */
   }
   button:not(:disabled) {
     cursor: pointer;

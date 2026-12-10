@@ -9,9 +9,8 @@ one. Both load `../.env`, so the provider gets `DATAROBOT_ENDPOINT` and `DATAROB
 
 | Task | Stack | Does |
 |---|---|---|
-| `task infra:up:dev` (in `task start`) | `INFRA_DEV_STACK`, default `dev` | `pulumi up`, then the use case and memory space ids into `../.env` |
-| `task infra:up:prod` (in `task deploy`) | `INFRA_STACK`, default `prod` | `pulumi up`, then `useCaseId` and the outputs block into `../.datarobot.yaml` |
-| `task infra:env` (in `task deploy:plan`) | the deployed one | writes the manifest from an existing stack; creates nothing |
+| `task infra:up:dev` (in `task start`) | `INFRA_DEV_STACK`, default `dev` | `pulumi up`, which writes the use case and memory space ids into `../.env` |
+| `task infra:up:prod` (in `task deploy`) | `INFRA_STACK`, default `prod` | `pulumi up`, which writes `useCaseId` and the outputs block into `../.datarobot.yaml` |
 | `task infra:down:prod` | `INFRA_STACK`, default `prod` | `pulumi destroy`: the use case and memory spaces, with their data |
 | `task infra:down:dev` | `INFRA_DEV_STACK`, default `dev` | the same, for the dev stack |
 | `task infra:up`, `task infra:down` | both | the `-dev` task, then the `-prod` one |
@@ -19,6 +18,10 @@ one. Both load `../.env`, so the provider gets `DATAROBOT_ENDPOINT` and `DATAROB
 Each creates its stack if it is missing and runs without asking. They need Pulumi logged in
 (`pulumi login`, or `pulumi login --local`); `PULUMI_CONFIG_PASSPHRASE` in `../.env` is the
 passphrase of a local backend's stacks, and may be empty.
+
+Every `pulumi up` first checks the DataRobot against the API contract (`contract.toml`, checked by
+`contract.py`) and stops, before creating anything, if an API or feature flag is missing:
+[API contract](../docs/reference/api-contract.md).
 
 Stack settings, set with `pulumi config set --stack <stack>` in this directory:
 
@@ -38,16 +41,19 @@ pulumi config set mem0LlmModel ...         # optional: the mem0 space's extracti
 | `API_TOKEN_CREDENTIAL_ID` | Only with `apiToken` set. The id of the example credential, on the workload |
 | `SESSION_SECRET_KEY` | Only with `SESSION_SECRET_KEY` in `../.env`. A `dr-credential:<id>/apiToken` reference to the credential that holds it, on the workload |
 
-Every other output whose name looks like an env var (`^[A-Z][A-Z0-9_]*$`) becomes an environment
-variable of the workload too (`outputs_to_manifest.py`):
+`__main__.py` collects these in `outputs`, exports them, and writes them once `pulumi up` resolves
+them, with `write_dotenv` and `write_manifest` from `stack_outputs.py` (tests: `task test:infra`). `INFRA_OUTPUTS`,
+set by the tasks above, picks the file; `pulumi preview` and a `pulumi up` by hand write nothing.
+Every entry of `outputs` becomes an environment variable of the workload:
 
-- Removing an export removes its variable on the next deploy.
-- Outputs with other names (lowercase, dashes) and non-scalar values are left out.
+- Names must look like env vars (`^[A-Z][A-Z0-9_]*$`), or the update fails.
+- Removing an entry removes its variable on the next deploy.
+- Non-scalar values are left out.
 - Secret outputs are skipped with a warning: the manifest stores literals. Store the secret as a
   DataRobot credential and export its id, as `API_TOKEN_CREDENTIAL_ID` does.
-- It refuses to write, and changes nothing, if the markers are missing or a name in the block is
-  also declared elsewhere in `environmentVars`.
-- It prints what it added, changed and removed. Commit the result with the `workloadId`.
+- The update fails, and the manifest stays as it was, if the markers are missing or a name in the
+  block is also declared elsewhere in `environmentVars`.
+- It logs what it added, changed and removed. Commit the result with the `workloadId`.
 
 ## The use case
 

@@ -191,7 +191,7 @@ class JdbcToolkit:
             if count is None:
                 raise ValueError("the COUNT returned NULL")
             return {**info, "rows": int(count), "estimate": True}
-        except (CredentialNeeded, GraphBubbleUp):
+        except CredentialNeeded, GraphBubbleUp:
             raise
         except Exception as exc:  # noqa: BLE001 - becomes "impact unknown"
             logger.info("jdbc %s: impact count failed: %s", source.name, type(exc).__name__)
@@ -344,7 +344,7 @@ class JdbcToolkit:
         @tool(
             description="Run one write statement (INSERT, UPDATE, DELETE, MERGE, CREATE, DROP, ALTER) on a writable "
             "source. Use ? placeholders with bind. The user may be asked to approve it first, with an estimate of "
-            "the rows affected. Not retried automatically. " + SUBAGENT_NOTE
+            "the rows affected. Never run twice automatically. " + SUBAGENT_NOTE
         )
         async def sql_execute(
             source: Writable, sql: str, runtime: ToolRuntime, bind: list[BindValue] | None = None

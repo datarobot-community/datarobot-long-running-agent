@@ -28,14 +28,34 @@ import logging
 import os
 import re
 import signal
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
-ErrorKind = Literal["auth", "not_found", "forbidden", "rate_limited", "timeout", "too_large", "invalid", "failed"]
+ErrorKind = Literal[
+    "auth", "not_found", "forbidden", "rate_limited", "transient", "timeout", "too_large", "invalid", "failed"
+]
+# A dropped or refused connection (``RPC failed; curl``: no HTTP status) or a gateway status: the
+# failures RetryTransport retries. Output naming another status is judged by it first (``classify``).
+_TRANSIENT = (
+    "could not resolve host",
+    "could not resolve proxy",
+    "failed to connect",
+    "connect tunnel failed",
+    "connection reset",
+    "connection timed out",
+    "empty reply from server",
+    "early eof",
+    "rpc failed; curl",
+    "returned error: 502",
+    "returned error: 503",
+    "returned error: 504",
+)
+
+_STATUS = re.compile(r"returned error: (\d{3})")
 
 # Proxy and CA settings git needs to reach the host on some networks: the only variables
 # passed through from the app's environment (besides PATH).
@@ -66,6 +86,7 @@ class GitError(Exception):
     def __init__(self, kind: ErrorKind, message: str) -> None:
         super().__init__(message)
         self.kind = kind
+        self.retry_reason = retry_reason(kind, message)
 
 
 def is_loopback(host: str | None) -> bool:
@@ -152,6 +173,7 @@ def classify(stderr: str) -> ErrorKind:
     restrictions, an org blocking fine-grained PATs, ...), which a fresh token would not fix; never ``auth``, or the caller's grant would be dropped (and with it every
     other tool sharing that provider) on each attempt, with reconnecting no help.
     ``not_found``: GitHub answers a valid token without access to a private repo this way.
+    ``transient``: ``_TRANSIENT``, judged last, so a refusal or a non-gateway status in the same output wins.
     """
     text = stderr.lower()
     if "rate limit" in text or "returned error: 429" in text:
@@ -176,7 +198,23 @@ def classify(stderr: str) -> ErrorKind:
             line.strip()[len("remote:") :].strip() for line in text.splitlines() if line.strip().startswith("remote:")
         )
         return "forbidden" if explained else "auth"
+    if any(status not in ("502", "503", "504") for status in _STATUS.findall(text)):
+        return "failed"
+    if any(s in text for s in _TRANSIENT):
+        return "transient"
     return "failed"
+
+
+def retry_reason(kind: ErrorKind, message: str) -> str | None:
+    """Why a failure is worth retrying, as RetryTransport would retry it: a transient one (its status,
+    else ``connection``) or a 429. None for the rest, a 403 rate limit included: it resets in minutes."""
+    if kind == "rate_limited" and "error: 429" in message:
+        return "429"
+    if kind != "transient":
+        return None
+    status = _STATUS.search(message)
+    reason: str = status[1] if status else "connection"
+    return reason
 
 
 def config_entries(base_url: str, token: str | None) -> list[tuple[str, str]]:
@@ -210,6 +248,7 @@ def git_env(home: Path, base_url: str, token: str | None, extra: Mapping[str, st
         "LANG": "C",
         "LC_ALL": "C",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1",  # see cache.py: filtered-out files stay out
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
     }
@@ -245,6 +284,29 @@ async def _watch_size(path: Path, max_bytes: int) -> None:
             return
 
 
+# Git's own progress lines (``--progress``); server ``remote:`` text never matches.
+_PROGRESS = re.compile(r"^(Enumerating|Counting|Compressing|Receiving|Resolving|Updating files)\b")
+PROGRESS_EVERY = 0.5  # seconds between two progress reports
+
+
+async def _read_stderr(
+    stream: asyncio.StreamReader, on_progress: Callable[[str], Awaitable[None]], secrets: Iterable[str]
+) -> bytes:
+    """All of git's stderr; the latest progress line goes to ``on_progress`` at most every
+    ``PROGRESS_EVERY`` seconds. Git rewrites a progress line with ``\\r``."""
+    chunks, pending, last = [], b"", 0.0
+    loop = asyncio.get_running_loop()
+    while chunk := await stream.read(4096):
+        chunks.append(chunk)
+        *lines, pending = re.split(rb"[\r\n]", pending + chunk)
+        texts = (b.decode(errors="replace").strip() for b in reversed(lines))
+        line = next((t for t in texts if _PROGRESS.match(t)), None)
+        if line and loop.time() - last >= PROGRESS_EVERY:
+            last = loop.time()
+            await on_progress(redact(line, secrets))
+    return b"".join(chunks)
+
+
 async def run_git(
     argv: Sequence[str],
     *,
@@ -256,8 +318,11 @@ async def run_git(
     watch: Path | None = None,
     env: Mapping[str, str] | None = None,
     git_bin: str = "git",
+    stdin: bytes | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
-    """Run ``git <argv>`` and return its stdout; raise ``GitError`` (redacted) on failure.
+    """Run ``git <argv>`` (``stdin`` fed to it) and return its stdout; raise ``GitError`` (redacted) on failure.
+    With ``on_progress``, git's progress lines go to it while it runs (pass ``--progress`` in ``argv``).
 
     ``base_url`` must already be normalized (``normalize_base_url``). ``watch`` is the
     directory whose growth while git runs ``max_bytes`` limits.
@@ -269,13 +334,31 @@ async def run_git(
     proc = await asyncio.create_subprocess_exec(
         git_bin,
         *argv,
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=git_env(home, base_url, token, env),
         start_new_session=True,
     )
-    communicate = asyncio.ensure_future(proc.communicate())
+    if on_progress is None:
+        communicate = asyncio.ensure_future(proc.communicate(stdin))
+    else:
+        stdout, stderr_stream, stdin_stream = proc.stdout, proc.stderr, proc.stdin
+        assert stdout is not None and stderr_stream is not None
+
+        async def feed() -> None:
+            if stdin_stream is not None and stdin is not None:
+                stdin_stream.write(stdin)
+                with contextlib.suppress(ConnectionError):
+                    await stdin_stream.drain()
+                stdin_stream.close()
+
+        async def streamed() -> tuple[bytes, bytes]:
+            out, err, _ = await asyncio.gather(stdout.read(), _read_stderr(stderr_stream, on_progress, secrets), feed())
+            await proc.wait()
+            return out, err
+
+        communicate = asyncio.ensure_future(streamed())
     watchdog = asyncio.ensure_future(_watch_size(watch, max_bytes)) if watch and max_bytes else None
     try:
         done, _ = await asyncio.wait(

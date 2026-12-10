@@ -55,9 +55,11 @@ def gateway(fake, monkeypatch) -> FakeGateway:
 async def make(gateway, tmp_path):
     built: list[B] = []
 
-    def build(plugins=None, **overrides) -> B:
-        settings = fake_settings(**{**FAST, "static_dir": str(tmp_path), **overrides})
-        app = create_app(settings, plugins if plugins is not None else [A2APlugin()])
+    def build(plugins=None, sections=None, **overrides) -> B:
+        """``sections``: workflow.yaml as plain dicts, e.g. ``{"a2a": {...}, "xaa": {...}}``."""
+        plugins = plugins if plugins is not None else [A2APlugin()]
+        settings = fake_settings(plugins, **{**FAST, "static_dir": str(tmp_path), **overrides, **(sections or {})})
+        app = create_app(settings, plugins)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://b.test", headers=ALICE)
         built.append(b := B(app, client))
         return b
@@ -146,7 +148,7 @@ async def test_agent_card_valid(b):
 async def test_card_url(make, monkeypatch):
     """Through the edge (X-Forwarded-*), the forwarded URL. Deployed without the prefix header (the
     Workload API's card sync, on the in-cluster host), DATAROBOT_ENDPOINT's host plus ROOT_PATH,
-    since that card is the one the registry stores. A2A_PUBLIC_URL overrides both."""
+    since that card is the one the registry stores. a2a.public_url overrides both."""
     monkeypatch.setenv("ROOT_PATH", "/api/v2/endpoints/workloads/w1")  # read at startup, like the rest
     b = make(datarobot_endpoint="https://app.example/api/v2")
     edge = {
@@ -160,11 +162,30 @@ async def test_card_url(make, monkeypatch):
     card = (await b.client.get("/a2a/.well-known/agent-card.json", headers=sync)).json()
     assert card["url"] == "https://app.example/api/v2/endpoints/workloads/w1/a2a/"
 
-    monkeypatch.setenv("A2A_PUBLIC_URL", "https://agents.example/travel/a2a/")
-    b = make([A2APlugin()], datarobot_endpoint="https://app.example/api/v2")
+    a2a = {"public_url": "https://agents.example/travel/a2a/"}
+    b = make(datarobot_endpoint="https://app.example/api/v2", sections={"a2a": a2a})
     for headers in (edge, sync):
         card = (await b.client.get("/a2a/.well-known/agent-card.json", headers=headers)).json()
         assert card["url"] == "https://agents.example/travel/a2a/"
+
+
+async def test_card_url_in_an_enclave(make, monkeypatch):
+    """An Enclave serves the workload at its own host and prefix, not the Hub route, so the card
+    the registry stores names those. Through the edge, the forwarded URL as before."""
+    monkeypatch.setenv("DR_WORKLOAD_EXTERNAL_URL_HOST", "workloads.example")
+    monkeypatch.setenv("DR_WORKLOAD_EXTERNAL_URL_PREFIX", "/workloads/w1/")
+    b = make(datarobot_endpoint="https://app.example/api/v2", workload_id="w1")
+    sync = {"host": "lrs.internal", "x-forwarded-host": "lrs.internal", "x-forwarded-proto": "https"}
+    card = (await b.client.get("/a2a/.well-known/agent-card.json", headers=sync)).json()
+    assert card["url"] == "https://workloads.example/workloads/w1/a2a/"
+    edge = {"x-forwarded-prefix": "/workloads/w1", "x-forwarded-proto": "https", "x-forwarded-host": "edge.example"}
+    card = (await b.client.get("/a2a/.well-known/agent-card.json", headers=edge)).json()
+    assert card["url"] == "https://edge.example/workloads/w1/a2a/"
+
+    monkeypatch.setenv("ROOT_PATH", "/api/v2/endpoints/workloads/w1")  # an explicit prefix keeps its host
+    b = make(datarobot_endpoint="https://app.example/api/v2", workload_id="w1")
+    card = (await b.client.get("/a2a/.well-known/agent-card.json", headers=sync)).json()
+    assert card["url"] == "https://app.example/api/v2/endpoints/workloads/w1/a2a/"
 
 
 async def test_root_card_is_the_same_card(b):
@@ -174,11 +195,12 @@ async def test_root_card_is_the_same_card(b):
     assert root.json() == (await b.client.get("/a2a/.well-known/agent-card.json")).json()
 
 
-async def test_card_settings(make, monkeypatch):
-    monkeypatch.setenv("A2A_NAME", "Travel desk")
-    monkeypatch.setenv("A2A_SKILLS", '[{"id": "flights", "name": "Flights", "description": "Books flights"}]')
-    card = (await make([A2APlugin(description="Books trips.")]).client.get("/a2a/.well-known/agent-card.json")).json()
+async def test_card_settings(make):
+    skills = {"flights": {"name": "Flights", "description": "Books flights"}}
+    b = make([A2APlugin()], sections={"a2a": {"name": "Travel desk", "description": "Books trips.", "skills": skills}})
+    card = (await b.client.get("/a2a/.well-known/agent-card.json")).json()
     assert (card["name"], card["description"], card["skills"][0]["id"]) == ("Travel desk", "Books trips.", "flights")
+    assert card["skills"][0]["tags"] == ["flights"]
 
 
 async def test_both_rpc_paths(b, gateway):

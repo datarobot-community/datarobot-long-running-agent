@@ -7,7 +7,6 @@ import csv
 import io
 import json
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -19,12 +18,13 @@ from backend.platform.credentials import (
     CredentialSpec,
     CredentialUnavailable,
 )
+from plugins.jdbc import DEMO_SEED
 from plugins.jdbc.backends import JdbcError, build_backends
 from plugins.jdbc.impact import read_only
 from plugins.jdbc.sources import parse_sources
 from plugins.jdbc.tools import JdbcToolkit, cleared
 
-SEED = str(Path(__file__).with_name("seed.sql"))
+SEED = str(DEMO_SEED)
 CONFIG: dict[str, Any] = {
     "demo": {
         "display_name": "Demo",

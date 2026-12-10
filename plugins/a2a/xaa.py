@@ -1,6 +1,6 @@
-"""Cross-application access (XAA) for A2A: what the agent card publishes (``Settings.xaa``), and
-reading a remote card's XAA settings. The exchange is ``core.xaa``; the inbound audience check is
-``backend.platform.audience``.
+"""Cross-application access (XAA) for A2A: what the agent card publishes (the ``xaa`` section's
+own flow), and reading a remote card's XAA settings. The exchange is ``core.xaa``; the inbound
+audience check is ``backend.platform.audience``.
 
 The card's auth blocks:
 
@@ -9,7 +9,7 @@ The card's auth blocks:
   in ``capabilities.extensions`` with everything else. Clients read both halves.
 * Otherwise: ``securitySchemes.bearerAuth`` (a DataRobot API token) and ``security: [{bearerAuth: []}]``.
 * The internal identity extension (``workload_id``, ``Settings.workload_id``) when deployed, and the
-  external identity extension when ``A2A_EXTERNAL_ID`` is set.
+  external identity extension when ``a2a.external_id`` is set.
 """
 
 from __future__ import annotations

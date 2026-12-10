@@ -39,12 +39,12 @@ uv:
     windows: irm https://astral.sh/uv/install.ps1 | iex
 node:
   name: Node.js
-  minimum-version: 22.18.0
+  minimum-version: 24.15.0
   command: node --version
   url: https://nodejs.org/
   install:
-    macos: brew install node
-    linux: curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash && . "$HOME/.nvm/nvm.sh" && nvm install 22
+    macos: if [ -n "$NVM_DIR" ]; then . "$NVM_DIR/nvm.sh" && nvm install 24 && nvm alias default 24; else brew install node; fi
+    linux: curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash && . "$HOME/.nvm/nvm.sh" && nvm install 24 && nvm alias default 24
     windows: winget install OpenJS.NodeJS
 npm:
   name: npm

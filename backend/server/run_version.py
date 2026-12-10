@@ -55,7 +55,7 @@ def graph_version(graph_factory: Callable[..., Any] | None) -> str:
     name = str(_canon(graph_factory))
     try:
         source = inspect.getsource(sys.modules[graph_factory.__module__])
-    except (KeyError, OSError, TypeError):  # no module, or no source on disk: the name alone
+    except KeyError, OSError, TypeError:  # no module, or no source on disk: the name alone
         return name
     return f"{name}:{hashlib.sha256(source.encode()).hexdigest()[:16]}"
 

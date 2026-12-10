@@ -1,9 +1,8 @@
 """IDN-17: a configured credential that no resolver can ever serve fails at startup, naming
-its owner (tool, A2A agent, MCP forwarded provider, JDBC source) and the credential."""
+its owner (tool, A2A agent, MCP forwarded provider, JDBC source) and the credential. The A2A and
+JDBC owners are tested with their plugins."""
 
 from __future__ import annotations
-
-import json
 
 import pytest
 from langchain_core.tools import tool
@@ -19,12 +18,11 @@ from backend.platform.credentials import (
     requires_credential,
 )
 from backend.server.factory import build_services
-from plugins.a2a.client import DR_TOKEN, credential_specs, parse_agents
-from plugins.jdbc import JdbcPlugin
 from tests.conftest import fake_settings
 
 GITHUB = CredentialSpec("token", "github")
 WAREHOUSE = CredentialSpec("basic", "warehouse", target="warehouse")
+DR_TOKEN = CredentialSpec("token", "datarobot")
 
 
 class NoServes:
@@ -88,20 +86,6 @@ def test_strict_turns_a_shared_token_into_a_startup_failure(monkeypatch):
     build_default_chain(strict=True, header_providers="datarobot").check({"MCP tool calls": DR_TOKEN})
 
 
-def test_a2a_specs_from_auth():
-    agents = parse_agents(
-        json.dumps(
-            [
-                {"name": "open", "url": "http://a.test"},
-                {"name": "gh", "url": "http://b.test", "auth": {"kind": "token", "provider": "github"}},
-                {"name": "dr", "url": "http://c.test", "auth": "datarobot"},
-            ]
-        )
-    )
-    assert credential_specs(agents, app_token=True) == {"A2A agent 'gh'": GITHUB}
-    assert credential_specs(agents, app_token=False) == {"A2A agent 'gh'": GITHUB, "A2A agent 'dr'": DR_TOKEN}
-
-
 class ToolPlugin:
     name = "needs-github"
 
@@ -123,15 +107,4 @@ def test_startup_fails_on_a_tool_credential_configured_nowhere(monkeypatch):
     monkeypatch.delenv("GITHUB_ACCESS_TOKEN", raising=False)
     with pytest.raises(ValueError, match="tool 'gh_whoami' needs the 'github' token"):
         build_services(fake_settings(agent_profile="bare"), [ToolPlugin()])
-    build_services(fake_settings(agent_profile="bare", credential_header_providers="github"), [ToolPlugin()])
-
-
-def test_startup_fails_on_a_jdbc_source_without_credentials(monkeypatch):
-    for var in ("WAREHOUSE_USER", "WAREHOUSE_PASSWORD"):
-        monkeypatch.delenv(var, raising=False)
-    sources = {"warehouse": {"backend": "duckdb", "url": ":memory:", "credentials": {"kind": "static"}}}
-    with pytest.raises(ValueError, match="JDBC source 'warehouse' needs the 'warehouse' basic"):
-        build_services(fake_settings(agent_profile="bare"), [JdbcPlugin(sources=sources)])
-    monkeypatch.setenv("WAREHOUSE_USER", "u")
-    monkeypatch.setenv("WAREHOUSE_PASSWORD", "p")
-    build_services(fake_settings(agent_profile="bare"), [JdbcPlugin(sources=sources)])
+    build_services(fake_settings(agent_profile="bare", credentials={"header_providers": ["github"]}), [ToolPlugin()])

@@ -1,11 +1,17 @@
-import { HttpAgent, runHttpRequest, transformHttpEventStream } from "@ag-ui/client";
+import {
+  HttpAgent,
+  runHttpRequest,
+  transformHttpEventStream,
+} from "@ag-ui/client";
 import type { BaseEvent, RunAgentInput } from "@ag-ui/core";
 import type { Observable } from "rxjs";
 import { create } from "zustand";
 import { AGENT_URL, BASE_PATH } from "./api";
 import { dropPinnedSkillMessages } from "./pinned-skills";
+import { trackMemoryRecall } from "./memory-recall";
 import { resumable } from "./resumable";
 import { dropSubagentSnapshotMessages } from "./subagents";
+import { trackToolProgress } from "./tool-progress";
 
 /** True from a dropped run stream until its next event (see `resumable`). */
 export const useConnection = create(() => ({ reconnecting: false }));
@@ -16,14 +22,24 @@ export const useConnection = create(() => ({ reconnecting: false }));
 class RecipeAgent extends HttpAgent {
   private events(threadId: string, after: number): Observable<BaseEvent> {
     const url = `${BASE_PATH}/api/threads/${threadId}/run/events?after=${after}`;
-    const init = { headers: { Accept: "text/event-stream" }, signal: this.abortController.signal };
-    return transformHttpEventStream(runHttpRequest(() => this.fetch(url, init)));
+    const init = {
+      headers: { Accept: "text/event-stream" },
+      signal: this.abortController.signal,
+    };
+    return transformHttpEventStream(
+      runHttpRequest(() => this.fetch(url, init)),
+    );
   }
 
-  private resumed(input: RunAgentInput, start: () => Observable<BaseEvent>): Observable<BaseEvent> {
+  private resumed(
+    input: RunAgentInput,
+    start: () => Observable<BaseEvent>,
+  ): Observable<BaseEvent> {
     const aborted = () => this.abortController.signal.aborted;
     const resume = (after: number) => this.events(input.threadId, after);
-    return resumable(start, resume, aborted, 1000, (reconnecting) => useConnection.setState({ reconnecting }));
+    return resumable(start, resume, aborted, 1000, (reconnecting) =>
+      useConnection.setState({ reconnecting }),
+    );
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
@@ -40,4 +56,9 @@ class RecipeAgent extends HttpAgent {
 // interrupts and refuses a run that doesn't answer them, so a thread switch clears them (App.tsx).
 // Subagent messages arrive nested from the live events; drop their flat snapshot copies.
 // A skill command's pinned SKILL.md is for the model, not the transcript.
-export const agent = new RecipeAgent({ url: AGENT_URL }).use(dropSubagentSnapshotMessages, dropPinnedSkillMessages);
+export const agent = new RecipeAgent({ url: AGENT_URL }).use(
+  dropSubagentSnapshotMessages,
+  dropPinnedSkillMessages,
+  trackToolProgress,
+  trackMemoryRecall,
+);

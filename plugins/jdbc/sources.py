@@ -1,8 +1,8 @@
-"""The source registry: ``JDBC_SOURCES`` parsed into ``DataSource`` objects, each source's
+"""The source registry: ``jdbc.sources`` (workflow.yaml) parsed into ``DataSource`` objects, each source's
 ``credentials`` block turned into a ``CredentialSpec`` for the credential seam, and the
 ``parameters`` template (``{credential.<field>}``) applied to a resolved ``Credential``.
 
-Validation runs at startup and fails fast with ``ValueError("JDBC_SOURCES[<name>]: ...")``.
+Validation runs at startup and fails fast with ``ValueError("jdbc.sources[<name>]: ...")``.
 Messages name keys, never values: a ``parameters`` value or a URL may hold a secret.
 
 Mechanics: imports nothing from ``backend.*`` except the credential seam (``backend.platform.credentials``).
@@ -10,7 +10,6 @@ Mechanics: imports nothing from ``backend.*`` except the credential seam (``back
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import string
@@ -104,30 +103,6 @@ class DataSource:
         return self.dialect is not None
 
 
-def load_config(value: str | Mapping[str, Any]) -> tuple[Mapping[str, Any], Path]:
-    """``JDBC_SOURCES`` as a mapping, plus the directory relative ``seed`` paths resolve
-    against: the file's directory when the value names a ``.json``/``.yaml``/``.yml`` file,
-    else the working directory. A value starting with ``{`` is JSON, anything else YAML."""
-    if isinstance(value, Mapping):
-        return value, Path.cwd()
-    text, base = value.strip(), Path.cwd()
-    if text.endswith((".json", ".yaml", ".yml")) and "\n" not in text and Path(text).is_file():
-        path = Path(text).resolve()
-        text, base = path.read_text(), path.parent
-    try:
-        if text.startswith("{"):
-            raw = json.loads(text)
-        else:
-            import yaml
-
-            raw = yaml.safe_load(text)
-    except Exception as exc:  # the parser's message may quote the (secret-bearing) text
-        raise ValueError(f"JDBC_SOURCES: not valid JSON or YAML ({type(exc).__name__})") from None
-    if not isinstance(raw, Mapping):
-        raise ValueError("JDBC_SOURCES: expected a mapping of source name -> settings")
-    return raw, base
-
-
 def _spec(name: str, block: Any, oauth_providers: set[str] | None) -> CredentialSpec | None:
     fail = _failer(name)
     block = {"kind": "none"} if block is None else block
@@ -146,21 +121,21 @@ def _spec(name: str, block: Any, oauth_providers: set[str] | None) -> Credential
         return CredentialSpec("fields", provider, fields=fields, target=name)
     if kind == "oauth":
         if not (oauth_provider := block.get("provider")):
-            raise fail("credentials.provider is required for kind oauth (an OAUTH_PROVIDERS name)")
+            raise fail("credentials.provider is required for kind oauth (an oauth.providers name)")
         if oauth_providers and oauth_provider not in oauth_providers:
             raise fail(
-                f"credentials.provider {oauth_provider!r} is not in OAUTH_PROVIDERS ({', '.join(sorted(oauth_providers))})"
+                f"credentials.provider {oauth_provider!r} is not in oauth.providers ({', '.join(sorted(oauth_providers))})"
             )
         if not oauth_providers:
             logger.warning(
-                "JDBC_SOURCES[%s]: OAUTH_PROVIDERS is not set; provider %r can't be checked", name, oauth_provider
+                "jdbc.sources[%s]: oauth.providers is empty; provider %r can't be checked", name, oauth_provider
             )
         return CredentialSpec("token", str(oauth_provider), scopes=tuple(block.get("scopes") or ()), target=name)
     raise fail(f"credentials.kind must be static, oauth or none (token_exchange is not in this slice), got {kind!r}")
 
 
 def _failer(name: str):
-    return lambda message: ValueError(f"JDBC_SOURCES[{name}]: {message}")
+    return lambda message: ValueError(f"jdbc.sources[{name}]: {message}")
 
 
 def template_fields(value: str) -> list[str]:
@@ -204,10 +179,8 @@ def _parameters(name: str, raw: Any, spec: CredentialSpec | None) -> dict[str, s
     return parameters
 
 
-def _source(name: str, raw: Any, oauth_providers: set[str] | None, base_dir: Path) -> DataSource:
+def _source(name: str, raw: Mapping[str, Any], oauth_providers: set[str] | None) -> DataSource:
     fail = _failer(name)
-    if not isinstance(raw, Mapping):
-        raise fail("expected a mapping")
     backend = raw.get("backend", "datarobot")
     if isinstance(backend, str) and backend.startswith("gateway:"):
         raise fail("gateway backends are not in this slice")
@@ -220,7 +193,7 @@ def _source(name: str, raw: Any, oauth_providers: set[str] | None, base_dir: Pat
         raise fail("url must be a file path or :memory: for backend duckdb")
     if backend == "datarobot" and not any(url.lower().startswith(p) for p in DIALECTS):
         logger.warning(
-            "JDBC_SOURCES[%s]: no SQL dialect is known for this JDBC URL prefix; sql_query and "
+            "jdbc.sources[%s]: no SQL dialect is known for this JDBC URL prefix; sql_query and "
             "sql_execute are refused for it (a single statement can't be confirmed)",
             name,
         )
@@ -239,13 +212,13 @@ def _source(name: str, raw: Any, oauth_providers: set[str] | None, base_dir: Pat
     if seed is not None:
         if backend != "duckdb":
             raise fail("seed is only for backend duckdb")
-        seed = (base_dir / str(seed)).resolve()
+        seed = Path(str(seed)).resolve()
         if not seed.is_file():
             raise fail(f"seed file {str(seed)!r} does not exist")
     return DataSource(
         name=name,
         display_name=str(raw.get("display_name") or name),
-        url=url if backend != "duckdb" or url == ":memory:" else str((base_dir / os.path.expanduser(url)).resolve()),
+        url=url if backend != "duckdb" or url == ":memory:" else str(Path(os.path.expanduser(url)).resolve()),
         backend=backend,
         spec=spec,
         parameters=_parameters(name, raw.get("parameters"), spec),
@@ -257,17 +230,18 @@ def _source(name: str, raw: Any, oauth_providers: set[str] | None, base_dir: Pat
     )
 
 
-def parse_sources(
-    raw: Mapping[str, Any], *, oauth_providers: Iterable[str] | None = None, base_dir: Path | None = None
-) -> dict[str, DataSource]:
-    """Every source, validated. ``oauth_providers``: the ``OAUTH_PROVIDERS`` names, to check
-    oauth sources against (empty: not checked, a warning)."""
+def parse_sources(raw: Mapping[str, Any], *, oauth_providers: Iterable[str] | None = None) -> dict[str, DataSource]:
+    """Every source (``{name: settings}``), validated. Relative ``seed`` and duckdb ``url`` paths
+    resolve against the working directory. ``oauth_providers``: the ``oauth.providers`` names, to
+    check oauth sources against (empty: not checked, a warning)."""
     providers = set(oauth_providers or ())
-    sources = {}
+    sources: dict[str, DataSource] = {}
     for name, settings in raw.items():
         if not isinstance(name, str) or not name.isidentifier():
-            raise ValueError(f"JDBC_SOURCES: source names must be identifiers, got {name!r}")
-        sources[name] = _source(name, settings, providers, base_dir or Path.cwd())
+            raise ValueError(f"jdbc.sources: a name must be an identifier, got {name!r}")
+        if not isinstance(settings, Mapping):
+            raise ValueError(f"jdbc.sources[{name}]: expected a mapping")
+        sources[name] = _source(name, settings, providers)
     return sources
 
 

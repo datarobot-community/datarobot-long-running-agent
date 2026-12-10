@@ -1,18 +1,11 @@
 """Git repos plugin: a ``clone_repo`` tool and a read-only, per-caller ``/repos/`` route.
 
-``clone_repo("owner/name", ref?)`` makes a shallow clone into ``REPOS_DIR``; the agent and its
+``clone_repo("owner/name", ref?)`` makes a shallow clone into ``git_repos.dir``; the agent and its
 declarative subagents then read it with ``ls``/``read_file``/``glob``/``grep`` under
 ``/repos/<owner>/<name>@<sha12>/`` (one path per commit, so the returned sha pins what is
 there). Each caller sees only their own clones; writes are refused.
 
-Configuration:
-
-- ``REPOS_ALLOWED``: comma-separated ``owner/name`` globs (``acme/*``). Required: ``plugin()``
-  fails without it.
-- ``REPOS_PROVIDER`` (``github``): the credential, ``CredentialSpec("token", provider)``,
-  resolved through the chain (``env``: ``GITHUB_ACCESS_TOKEN``; ``platform_oauth`` later).
-- ``REPOS_BASE_URL`` (``https://github.com``), ``REPOS_DIR`` (``$TMPDIR/agent-repos``),
-  ``REPOS_TIMEOUT`` (120 s per git call), ``REPOS_MAX_MB`` (500 per repo).
+Configuration is the ``git_repos`` section of workflow.yaml (``Config``); keys and env vars: README.md.
 
 Glue only; mechanics are ``gitcmd`` (git runner, token handling, redaction, limits), ``cache``
 (per-caller layout, fetch, checkout) and ``tools``.
@@ -20,12 +13,13 @@ Glue only; mechanics are ``gitcmd`` (git runner, token handling, redaction, limi
 
 from __future__ import annotations
 
-import os
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from core.config import parse_list
+from pydantic import Field
+
+from core.config import Section, env
 from core.credentials import CredentialSpec
 from core.hooks import PluginContext, hookimpl
 
@@ -39,56 +33,68 @@ if TYPE_CHECKING:
 ROUTE = "/repos/"
 
 
+class Config(Section):
+    """The ``git_repos`` section of workflow.yaml."""
+
+    allowed: list[str] = Field(  # owner/name globs to clone
+        ["datarobot-oss/datarobot-agent-skills", "datarobot-oss/cli"],
+        min_length=1,
+        json_schema_extra=env("REPOS_ALLOWED"),
+    )
+    # The credential: CredentialSpec("token", provider), resolved through the chain.
+    provider: str = Field("github", min_length=1, json_schema_extra=env("REPOS_PROVIDER"))
+    base_url: str = Field("https://github.com", json_schema_extra=env("REPOS_BASE_URL"))
+    dir: str | None = Field(None, json_schema_extra=env("REPOS_DIR"))  # default: $TMPDIR/agent-repos
+    timeout: float = Field(120.0, gt=0, json_schema_extra=env("REPOS_TIMEOUT"))  # seconds per git call
+    max_mb: float = Field(500.0, gt=0, json_schema_extra=env("REPOS_MAX_MB"))  # per repo
+    max_file_mb: float = Field(1.0, gt=0, json_schema_extra=env("REPOS_MAX_FILE_MB"))  # larger files aren't fetched
+
+
 class GitReposPlugin:
     name = "git_repos"
+    config_model = Config
 
-    def __init__(
-        self,
-        *,
-        allowed: str | None = None,
-        repos_dir: str | os.PathLike[str] | None = None,
-        provider: str | None = None,
-        base_url: str | None = None,
-        timeout: float | None = None,
-        max_mb: float | None = None,
-        git_bin: str = "git",
-    ) -> None:
-        env = os.environ
-        self.allowed = parse_list(allowed if allowed is not None else env.get("REPOS_ALLOWED", ""))
-        self.repos_dir = Path(repos_dir or env.get("REPOS_DIR") or Path(tempfile.gettempdir()) / "agent-repos")
-        self.spec = CredentialSpec("token", provider or env.get("REPOS_PROVIDER") or "github")
-        self.base_url = base_url or env.get("REPOS_BASE_URL") or "https://github.com"
-        self.timeout = timeout if timeout is not None else float(env.get("REPOS_TIMEOUT") or 120)
-        self.max_bytes = int((max_mb if max_mb is not None else float(env.get("REPOS_MAX_MB") or 500)) * 1024 * 1024)
-        self.git_bin = git_bin
+    def __init__(self) -> None:
+        self.spec: CredentialSpec | None = None
+        self.repos_dir: Path | None = None
         self._cache: RepoCache | None = None
         self._backends: dict[str, Any] = {}
         self._read_only: Any = None
 
-    @property
-    def cache(self):
-        """The repo cache (built once; validates ``REPOS_BASE_URL``)."""
+    def setup(self, section: Config) -> RepoCache:
+        """The repo cache and the credential spec, from ``section`` (built once; validates the base
+        URL)."""
         if self._cache is None:
             from .cache import RepoCache
 
+            self.spec = self.spec or CredentialSpec("token", section.provider)
+            self.repos_dir = Path(section.dir or Path(tempfile.gettempdir()) / "agent-repos")
             self._cache = RepoCache(
                 self.repos_dir,
-                base_url=self.base_url,
-                timeout=self.timeout,
-                max_bytes=self.max_bytes,
-                git_bin=self.git_bin,
+                base_url=section.base_url,
+                timeout=section.timeout,
+                max_bytes=int(section.max_mb * 1024 * 1024),
+                max_file_bytes=int(section.max_file_mb * 1024 * 1024),
             )
+        return self._cache
+
+    @property
+    def cache(self) -> RepoCache:
+        if self._cache is None:
+            raise RuntimeError("git_repos: the repo cache is built by the plugin's hooks")
         return self._cache
 
     @hookimpl
     def agent_tools(self, context: PluginContext) -> list[BaseTool]:
         from .tools import make_clone_repo
 
-        return [make_clone_repo(self.cache, self.spec, self.allowed, ROUTE)]
+        section = context.settings.git_repos
+        cache = self.setup(section)
+        return [make_clone_repo(cache, cast(CredentialSpec, self.spec), section.allowed, ROUTE)]
 
     @hookimpl
     def agent_backend_routes(self, context: PluginContext) -> dict[str, Callable[[Any], Any]]:
-        self.cache  # noqa: B018 - validate the configuration at startup
+        self.setup(context.settings.git_repos)  # validates the configuration at startup
         self._read_only = context.read_only_backend
         return {ROUTE: self.route}
 
@@ -110,7 +116,4 @@ class GitReposPlugin:
 
 def plugin() -> GitReposPlugin:
     """The plugin object ``PLUGINS=git_repos`` loads (``backend.extensions.load_plugins``)."""
-    plugin = GitReposPlugin()
-    if not plugin.allowed:
-        raise ValueError("git_repos needs REPOS_ALLOWED, a comma list of owner/name globs such as my-org/*")
-    return plugin
+    return GitReposPlugin()

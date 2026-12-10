@@ -2,10 +2,12 @@
 
     # B serves A2A (default profile: send_message needs approval)
     PLUGINS=a2a A2A_PUBLIC_CARD=true uv run uvicorn backend.main:app --port 8096
-    # A delegates to B (travel profile: A has no send_message of its own)
-    AGENT_PROFILE=travel \\
-      A2A_AGENTS='[{"name": "b", "url": "http://localhost:8096/a2a", "description": "Remote assistant B"}]' \\
-      uv run uvicorn backend.main:app --port 8095
+    # A delegates to B (travel profile: A has no send_message of its own), with this added to
+    # workflow.yaml:
+    #   a2a:
+    #     agents:
+    #       - {name: b, url: http://localhost:8096/a2a, description: Remote assistant B}
+    PLUGINS=a2a AGENT_PROFILE=travel uv run uvicorn backend.main:app --port 8095
     uv run python -m tests.plugins.a2a.smoke --b http://localhost:8096 --a http://localhost:8095
 
 (1) B directly over A2A JSON-RPC, in the v0.3 dialect (``message/send``, ``"kind"`` parts,
@@ -219,7 +221,7 @@ def a_delegates(a: httpx.Client, b: A2A, threads: list[str]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--a", default="http://localhost:8095", help="instance A (A2A_AGENTS lists b)")
+    parser.add_argument("--a", default="http://localhost:8095", help="instance A (its a2a.agents lists b)")
     parser.add_argument("--b", default="http://localhost:8096", help="instance B (PLUGINS=a2a)")
     parser.add_argument("--keep", action="store_true", help="Don't delete the threads")
     parser.add_argument("--only", choices=["b", "a"], help="Run one part only")

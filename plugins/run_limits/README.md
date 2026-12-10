@@ -9,9 +9,16 @@ platform (see [What stays with the platform](#what-stays-with-the-platform)).
 
 ## Configuration
 
-`RUN_LIMITS` is the plugin's only setting. Unset, the defaults below apply.
-`RUN_LIMITS=tokens=500000,minutes=20` overrides those keys; the rest keep their defaults. An
-unknown key, a value that isn't a number, or a value that isn't positive fails startup.
+The `run_limits` section of `workflow.yaml` is the plugin's only setting. Without it, the defaults
+below apply. Keys you set override those; the rest keep their defaults. Env overrides one key:
+`RUN_LIMITS_TOKENS` for `tokens`. An unknown key, a value
+that isn't a number, or a value that isn't positive fails startup.
+
+```yaml
+run_limits:
+  tokens: 500000
+  minutes: 20
+```
 
 | Key | Default | Counts |
 |---|---|---|
@@ -22,7 +29,7 @@ unknown key, a value that isn't a number, or a value that isn't positive fails s
 | `parallel_subagents` | 5 | `task` calls run from one model turn. The rest are refused |
 | `interrupts` | 10 | Pauses for a human in one run |
 
-The defaults are meant never to stop a normal chat. The E2E tests (`task smoke`) finish well
+The defaults are meant never to stop a normal chat. The E2E tests (`task e2e`) finish well
 inside them: their longest turn, the delegated one, takes 4 model calls.
 
 ## How it works
@@ -119,10 +126,10 @@ handler counts a fork's spend instead.
 
 ```bash
 PLUGINS=run_limits uv run uvicorn backend.main:app --port 8765
-task smoke   # passes as without the plugin
+task e2e   # passes as without the plugin
 ```
 
-With `RUN_LIMITS=model_calls=1` too, every turn of the smoke test ends with the "Stopped" reply after
+With `run_limits: {model_calls: 1}` in `workflow.yaml` too, every turn of the E2E tests ends with the "Stopped" reply after
 its first model call, and the stored history shows it.
 
 ## What stays with the platform

@@ -48,9 +48,9 @@ def collected(reader) -> dict[str, object]:
     return {m.name: m for rm in data.resource_metrics for sm in rm.scope_metrics for m in sm.metrics}
 
 
-async def run_custom(memory, script, tools=(get_current_time,)):
+async def run_custom(memory, script, tools=(get_current_time,), **settings):
     model = ScriptedChatModel(script=script)
-    runner = custom_runner(memory, fake_settings(), model, list(tools))
+    runner = custom_runner(memory, fake_settings(**settings), model, list(tools))
     thread_id = str(uuid.uuid4())
     events = await collect(runner, run_input(thread_id, PROMPT))
     return model, thread_id, events
@@ -97,9 +97,8 @@ async def test_custom_graph_span_tree(memory, spans, metric_reader):
 
 
 async def test_custom_graph_content_capture(monkeypatch, memory, spans):
-    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
     script = [tool_call("get_current_time", {"timezone": "Europe/Lisbon"}, "call_t1"), answer("Noon.")]
-    await run_custom(memory, script)
+    await run_custom(memory, script, otel_capture_message_content=True)
     finished = spans.get_finished_spans()
     chats = by_name(finished, "chat ")
     assert PROMPT in chats[0].attributes["gen_ai.input.messages"]

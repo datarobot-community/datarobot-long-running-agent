@@ -131,9 +131,11 @@ def make_runner(
     threads = MemoryThreadStore(memory)
     checkpointer = MemoryCheckpointStore(memory, cached_threads=settings.cached_threads)
     extensions = extensions or Extensions()
+    graph = graph_module.build_graph(settings, checkpointer, extensions, MemoryDocStore(memory))
     adapter = AgentAdapter(
         name=graph_module.AGENT_NAME,
-        graph=graph_module.build_graph(settings, checkpointer, extensions, MemoryDocStore(memory)),
+        graph=graph,
+        config=graph.config,
         interrupt_handlers=[ToolApprovalHandler(), *extensions.interrupt_handlers],
         enable_legacy_on_interrupt_event=False,
         emit_interrupt_outcome=True,

@@ -7,7 +7,6 @@ import asyncio
 import base64
 import json
 import logging
-import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -15,8 +14,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast, override
 from weakref import WeakKeyDictionary
 
-from core.config import parse_list
-from core.credentials import EXPIRY_MARGIN, EXTERNAL_HEADER, cache_seconds
+from core.config import AgentConfig, XAAConfig, XAATarget
+from core.credentials import DEFAULT_CACHE_SECONDS, EXPIRY_MARGIN, EXTERNAL_HEADER
 
 if TYPE_CHECKING:
     import httpx
@@ -30,8 +29,7 @@ ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
 CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 PRIVATE_KEY_JWT = "private_key_jwt"
 TIMEOUT = 30.0  # seconds per token request
-IMPLS = ("okta_sdk", "http")  # XAA_TOKEN_EXCHANGE_IMPL values; the first is the default
-ENV_FIELDS = ("TRUSTED_ISSUER", "EXCHANGE_AUDIENCE", "TOKEN_URL")  # required; the rest are optional
+IMPLS = ("okta_sdk", "http")  # xaa.token_exchange_impl values; the first is the default
 EXPIRY_LEEWAY = 30  # seconds past a caller token's exp still sent to the IdP
 
 
@@ -56,30 +54,32 @@ class FlowParams:
     token_endpoint_auth_method: str = PRIVATE_KEY_JWT
 
     @classmethod
-    def from_env(cls, prefix: str) -> FlowParams | None:
-        """The ``<prefix>*`` settings. None when unset; partly set is a startup error.
-        ``TRUSTED_ISSUER`` alone is not partly set: it is also ``AgentKey.issuer``."""
-        values = {name: os.getenv(prefix + name, "").strip() for name in ENV_FIELDS}
-        if not any(value for name, value in values.items() if name != "TRUSTED_ISSUER"):
+    def from_config(cls, xaa: XAAConfig | None) -> FlowParams | None:
+        """The agent's own flow from the ``xaa`` section; None without ``exchange_audience``."""
+        if xaa is None or not xaa.exchange_audience or not xaa.token_url:
             return None
-        if missing := [prefix + name for name, value in values.items() if not value]:
-            raise ValueError(f"XAA is partly configured; set {', '.join(missing)}")
-        method = os.getenv(prefix + "TOKEN_ENDPOINT_AUTH_METHOD", "").strip() or PRIVATE_KEY_JWT
-        if method != PRIVATE_KEY_JWT:
-            raise ValueError(f"{prefix}TOKEN_ENDPOINT_AUTH_METHOD: only {PRIVATE_KEY_JWT} is supported")
-        scopes = os.getenv(prefix + "SCOPES")
         return cls(
-            trusted_issuer=values["TRUSTED_ISSUER"],
-            exchange_audience=values["EXCHANGE_AUDIENCE"],
-            token_url=values["TOKEN_URL"],
-            target_audience=os.getenv(prefix + "TOKEN_AUDIENCE", "").strip() or None,
-            scopes=parse_list(scopes) if scopes is not None else ["read_data"],
-            token_endpoint_auth_method=method,
+            trusted_issuer=xaa.trusted_issuer,
+            exchange_audience=xaa.exchange_audience,
+            token_url=xaa.token_url,
+            target_audience=xaa.token_audience,
+            scopes=list(xaa.scopes),
+            token_endpoint_auth_method=xaa.token_endpoint_auth_method,
         )
 
-
-def _env(name: str) -> str:
-    return os.getenv(name, "").strip()
+    @classmethod
+    def for_target(cls, xaa: XAAConfig, target: XAATarget) -> FlowParams:
+        """One target's flow: ``target`` over the agent's ``trusted_issuer`` (see ``XAATarget``)."""
+        audience = target.exchange_audience or xaa.exchange_audience
+        if not audience:
+            raise ValueError("an xaa target needs exchange_audience, here or in the top-level xaa section")
+        return cls(
+            trusted_issuer=xaa.trusted_issuer,
+            exchange_audience=audience,
+            token_url=target.token_url,
+            target_audience=target.token_audience,
+            scopes=list(target.scopes),
+        )
 
 
 @dataclass(frozen=True, repr=False)
@@ -88,21 +88,19 @@ class AgentKey:
 
     principal_id: str
     jwk: dict[str, Any]
-    impl: str = IMPLS[0]  # XAA_TOKEN_EXCHANGE_IMPL
-    issuer: str = ""  # XAA_TRUSTED_ISSUER: the only org AS ``exchange`` sends a caller's token to
+    impl: str = IMPLS[0]  # xaa.token_exchange_impl
+    issuer: str = ""  # xaa.trusted_issuer: the only org AS ``exchange`` sends a caller's token to
 
     @classmethod
-    def from_env(cls) -> AgentKey:
-        """Stripped: a secret file's trailing newline would end up in the assertion's ``iss``."""
-        principal, raw = _env("IDP_AGENT_ID"), _env("IDP_AGENT_PRIVATE_KEY_JWK")
+    def from_config(cls, config: AgentConfig) -> AgentKey:
+        """The key from ``idp_agent_id`` and ``idp_agent_private_key_jwk`` (``IDP_AGENT_ID``,
+        ``IDP_AGENT_PRIVATE_KEY_JWK``); issuer and impl from the ``xaa`` section."""
+        principal, raw = config.idp_agent_id, config.idp_agent_private_key_jwk
         if not principal or not raw:
             raise ValueError("XAA needs IDP_AGENT_ID and IDP_AGENT_PRIVATE_KEY_JWK")
-        if not (issuer := _env("XAA_TRUSTED_ISSUER")):
-            raise ValueError("XAA needs XAA_TRUSTED_ISSUER, the Okta org the agent sends users' tokens to")
-        impl = (os.getenv("XAA_TOKEN_EXCHANGE_IMPL") or IMPLS[0]).strip().lower()
-        if impl not in IMPLS:
-            raise ValueError(f"XAA_TOKEN_EXCHANGE_IMPL must be one of {', '.join(IMPLS)}, got {impl!r}")
-        return cls(principal, parse_jwk(raw), impl, issuer)
+        if (xaa := config.xaa) is None:
+            raise ValueError("XAA needs the xaa section in workflow.yaml, with trusted_issuer: the Okta org")
+        return cls(principal, parse_jwk(raw), xaa.token_exchange_impl, xaa.trusted_issuer)
 
     @override
     def __repr__(self) -> str:
@@ -203,23 +201,26 @@ def _token(response: httpx.Response, step: int, url: str) -> str:
 
 class RunTokens:
     """Exchanged tokens per run and target: ``docs/concepts/xaa.md#limitations``. Keyed weakly on the
-    run's credentials object, so they go with the run."""
+    run's credentials object, so they go with the run, and reused for its ``max_age`` (default: the
+    run's, ``credentials.cache_seconds``)."""
 
     def __init__(self, *, max_age: float | None = None, clock: Callable[[], float] = time.monotonic) -> None:
-        self.max_age = cache_seconds() if max_age is None else max_age
+        self.max_age = max_age
         self._clock = clock
         # run -> target -> (token, its exp, when it was exchanged)
         self._runs: WeakKeyDictionary[Any, dict[str, tuple[str, float, float]]] = WeakKeyDictionary()
 
     async def get(self, ctx: Any, target: str, subject_token: str, make: Callable[[], Awaitable[str]]) -> str:
         _check_not_expired(subject_token)  # before reuse: an expired caller gets no cached token
-        run = self._runs.setdefault(getattr(ctx, "credentials", ctx), {})  # one object per run
+        key = getattr(ctx, "credentials", ctx)  # one object per run
+        run = self._runs.setdefault(key, {})
+        max_age = self.max_age if self.max_age is not None else getattr(key, "max_age", DEFAULT_CACHE_SECONDS)
         token, exp, obtained = run.get(target, ("", 0.0, 0.0))
-        if exp - EXPIRY_MARGIN <= time.time() or self._clock() - obtained >= self.max_age:
+        if exp - EXPIRY_MARGIN <= time.time() or self._clock() - obtained >= max_age:
             token, obtained = await make(), self._clock()
             try:
                 exp = float(unverified_claims(token).get("exp") or 0)
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 exp = 0.0
             run[target] = (token, exp, obtained)
         return token
@@ -252,7 +253,7 @@ async def exchange(
     of either implementation, so its transport (retries) applies to both; ``network`` replaces it
     for the SDK (tests)."""
     if params.trusted_issuer.rstrip("/") != key.issuer.rstrip("/"):
-        raise XAAError(f"Token exchange refused: issuer {params.trusted_issuer} is not XAA_TRUSTED_ISSUER")
+        raise XAAError(f"Token exchange refused: issuer {params.trusted_issuer} is not xaa.trusted_issuer")
     _check_not_expired(subject_token)
     if key.impl == "http":
         return await _exchange_http(params, subject_token, key, client)
@@ -326,7 +327,7 @@ async def _exchange_http(
 
     org_url = params.trusted_issuer.rstrip("/") + "/oauth2/v1/token"
     owned = client is None
-    http = client or httpx.AsyncClient()
+    http = client or httpx.AsyncClient()  # unretried: core imports no retry, so the plugins pass their retrying client
     try:
         logger.info("XAA step 1: ID-JAG from %s for %s", org_url, params.exchange_audience)
         response = await http.post(

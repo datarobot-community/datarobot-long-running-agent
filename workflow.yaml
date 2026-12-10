@@ -1,0 +1,63 @@
+# The agent's settings. Env overrides any key (LLM_MODEL for llm_model, MCP_TIMEOUT for mcp.timeout,
+# MCP_SERVERS_JIRA_URL for mcp.servers.jira.url); secrets and PLUGINS are env only. Named blocks
+# are maps keyed by name, never lists. `${VAR}` reads one env var into a value. Format:
+# docs/reference/workflow-yaml.md; keys: docs/reference/configuration.md and each plugin's README.
+version: 1
+
+slash_builtins: all  # all, none, or the ones to keep: [new, help]
+
+mcp:
+  servers:
+    global: {}  # DataRobot Global MCP; the default when this section is left out
+
+jdbc:
+  sources:
+    demo:  # in-process DuckDB with made-up data; the default when this section is left out
+      backend: duckdb
+      url: ":memory:"
+      seed: plugins/jdbc/demo.sql
+      description: Demo customers and orders.
+
+git_repos:
+  allowed:  # the default; owner/name globs
+    - datarobot-oss/datarobot-agent-skills
+    - datarobot-oss/cli
+
+mem0:
+  threshold: 0.8
+
+a2a:
+  description: A LangGraph deep agent on DataRobot.  # the agent card's; its name is the agent's
+  public_card: false  # the default; docs/guides/deployment.md#optional-a-public-agent-card
+  skills:
+    chat:  # the default
+      name: Chat
+      description: Answers questions and uses the agent's tools.
+
+guardrails:
+  moderation:
+    timeout_sec: 10
+    timeout_action: score  # when a stage gets no verdict: block withholds, score lets it through
+    guards:
+      - name: Prompt Token Limit
+        type: ootb
+        ootb_type: token_count
+        stage: prompt
+        intervention:
+          action: block
+          message: "Your message is too long (over 4000 tokens). Please shorten it and try again."
+          conditions:
+            - comparator: greaterThan
+              comparand: 4000
+      - name: Response Token Limit
+        type: ootb
+        ootb_type: token_count
+        stage: response
+        intervention:
+          action: report
+          conditions:
+            - comparator: greaterThan
+              comparand: 8000
+
+run_limits:
+  tokens: 1000000

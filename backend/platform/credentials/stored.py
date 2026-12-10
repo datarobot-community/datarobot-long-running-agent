@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 NAMESPACE = "request_tokens"
 INFO = b"run-token-encryption"
 MIN_KEY_BYTES = 32
-# ponytail: one lifetime for opaque (non-JWT) tokens; make it a setting if a provider needs another
+# One lifetime for opaque (non-JWT) tokens; make it a setting if a provider needs another.
 DEFAULT_TTL = 3600.0
 
 
@@ -74,11 +74,11 @@ class StoredTokens:
         self.keys = [derive_key(secret), *([derive_key(previous)] if previous else [])]
 
     @classmethod
-    def from_env(cls, store: DocStore, headers: ForwardedHeaders) -> StoredTokens | None:
-        """None without ``SESSION_SECRET_KEY`` (nothing is stored); a short key fails at startup."""
-        if not (secret := os.getenv("SESSION_SECRET_KEY")):
-            return None
-        return cls(store, headers, secret, os.getenv("SESSION_SECRET_KEY_PREVIOUS") or None)
+    def from_secret(
+        cls, store: DocStore, headers: ForwardedHeaders, secret: str, previous: str = ""
+    ) -> StoredTokens | None:
+        """None without a ``session_secret_key`` (nothing is stored); a short key fails at startup."""
+        return cls(store, headers, secret, previous or None) if secret else None
 
     @staticmethod
     def _aad(scope: str, thread_id: str, provider: str) -> bytes:

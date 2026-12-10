@@ -1,0 +1,106 @@
+# The DataRobot API this template needs: its contract with DataRobot, in place of a DataRobot
+# version pin. `task start` (so `dr start`) and every `pulumi up` of the stack check the target
+# DataRobot against it with contract.py. docs/reference/api-contract.md says what bumps `version`.
+#
+# Three kinds of entry, each optionally limited by `plugin` (on in PLUGINS), `unless_env` (that
+# env var unset) or `artifact_type` (artifact.type in .datarobot.yaml):
+#   [[spec]]         a service's OpenAPI spec, and the operations, query parameters and request
+#                    body fields we call in it. `{...}` in a path matches any parameter name.
+#   [[route]]        a GET that must answer 2xx: for APIs that publish no spec.
+#   [[entitlement]]  a feature flag that must exist and be on for the token's user.
+version = "1.0.0"
+
+# The Agentic Memory Service (backend/platform/memory.py, through the datarobot SDK): threads,
+# runs, checkpoints and app data. Paths are relative to {DATAROBOT_ENDPOINT}/memory.
+[[spec]]
+name = "Agentic Memory Service"
+url = "memory/openapi.json"
+
+[[spec.operations]]
+method = "GET"
+path = "/{space}/"
+
+[[spec.operations]]
+method = "POST"
+path = "/{space}/sessions/"
+body = ["participants", "deduplicationKey", "description", "metadata", "lifecycleStrategies"]
+
+[[spec.operations]]
+method = "GET"
+path = "/{space}/sessions/"
+query = ["offset", "limit", "description", "deduplicationKey"]
+
+[[spec.operations]]
+method = "GET"
+path = "/{space}/sessions/{session}/"
+
+[[spec.operations]]
+method = "PATCH"
+path = "/{space}/sessions/{session}/"
+body = ["metadata", "description"]
+
+[[spec.operations]]
+method = "DELETE"
+path = "/{space}/sessions/{session}/"
+
+[[spec.operations]]
+method = "GET"
+path = "/{space}/sessions/{session}/events/"
+query = ["offset", "limit"]
+
+[[spec.operations]]
+method = "POST"
+path = "/{space}/sessions/{session}/events/batch/"
+body = ["events"]
+
+[[spec.operations]]
+method = "PATCH"
+path = "/{space}/sessions/{session}/events/batch/"
+body = ["events"]
+
+[[spec.operations]]
+method = "PATCH"
+path = "/{space}/sessions/{session}/events/{event}/"
+query = ["createdAt"]
+body = ["body"]
+
+[[spec.operations]]
+method = "DELETE"
+path = "/{space}/sessions/{session}/events/{event}/"
+
+# mem0 creates its own space when MEM0_SPACE_ID is unset (plugins/mem0/client.py).
+[[spec.operations]]
+method = "POST"
+path = "/new/"
+plugin = "mem0"
+
+# Pulumi creates the app's use case (infra/__main__.py).
+[[route]]
+name = "Use cases"
+path = "useCases/?limit=1"
+
+# Pulumi stores SESSION_SECRET_KEY as a credential for the workload (infra/__main__.py).
+[[route]]
+name = "Credentials"
+path = "credentials/?limit=1"
+
+# `dr workload up` deploys the agent as a workload.
+[[route]]
+name = "Workload API"
+path = "workloads/?limit=1"
+
+# The default LLM (backend/graph.py). LLM_WORKLOAD_ID points the agent at a workload instead.
+[[route]]
+name = "LLM Gateway"
+path = "genai/llmgw/catalog/?limit=1"
+unless_env = "LLM_WORKLOAD_ID"
+
+# mem0 reads and writes through the Memory Service's mem0 routes (plugins/mem0/README.md).
+[[entitlement]]
+name = "ENABLE_AGENTIC_MEMORY_API"
+plugin = "mem0"
+
+# An `agent` artifact, which DataRobot registers an A2A card for (docs/guides/deployment.md).
+[[entitlement]]
+name = "ENABLE_WORKLOAD_API_AGENT"
+artifact_type = "agent"

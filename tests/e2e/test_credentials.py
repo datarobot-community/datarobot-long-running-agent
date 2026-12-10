@@ -2,7 +2,7 @@
 ``credential_required``, resume with the credential, decline, cancel, and a rejected token.
 
 Starts its own local server, ``tests/e2e/credential_probe.py``, with the backend's env
-(``task smoke`` loads ``.env``). Skipped unless ``E2E_URL`` is set, like ``test_agent.py``.
+(``task e2e`` loads ``.env``). Skipped unless ``E2E_URL`` is set, like ``test_agent.py``.
 A real model may not call the tool; each turn is retried once with a blunter prompt.
 """
 

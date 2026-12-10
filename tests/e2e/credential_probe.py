@@ -1,6 +1,6 @@
 """The credential probe app: the normal app with one test plugin, for ``test_credentials.py``.
 
-Not a shipped plugin: it lives here and is never in ``PLUGINS``. ``CREDENTIAL_HEADER_PROVIDERS``
+Not a shipped plugin: it lives here and is never in ``PLUGINS``. ``credentials.header_providers``
 defaults to ``probe``. It adds:
 
 - a ``probe_whoami`` tool that declares ``CredentialSpec("token", "probe")`` and returns a
@@ -27,12 +27,11 @@ def fingerprint(token: str) -> str:
 def build_app():
     import logging
     import os
-    from dataclasses import replace
 
     from langchain.tools import ToolRuntime
     from langchain_core.tools import tool
 
-    from backend.config import get_settings
+    from backend.extensions import load_settings
     from backend.platform.net import patch_httpcore
     from backend.server.context import RunContext
     from backend.server.factory import create_app
@@ -79,10 +78,11 @@ def build_app():
         def app_credential_resolvers(self):
             return {"probe": ProbeResolver()}
 
-    settings = get_settings()
-    if not settings.credential_header_providers:
-        settings = replace(settings, credential_header_providers="probe")
-    return create_app(settings, [CredentialProbePlugin()])
+    plugins = [CredentialProbePlugin()]
+    settings = load_settings(plugins)
+    if not settings.credentials.header_providers:
+        settings = load_settings(plugins, credentials={"header_providers": ["probe"]})
+    return create_app(settings, plugins)
 
 
 def __getattr__(name: str) -> Any:

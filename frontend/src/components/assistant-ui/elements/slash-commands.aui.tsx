@@ -343,7 +343,8 @@ export const DeleteThreadDialog: FC<{ open: boolean; onOpenChange: (open: boolea
 const SKILL_NAMES = new Set((COMMANDS_CONFIG?.skills ?? []).map((s) => s.name));
 
 /** User message text with a leading skill command shown as a chip. */
-export const UserTextWithCommand: TextMessagePartComponent = ({ text }) => {
+export const UserTextWithCommand: TextMessagePartComponent = ({ text: raw }) => {
+  const text = raw.trim(); // pre-line would show a trailing newline as an empty line
   const parsed = parseCommand(text);
   const isSkill = parsed !== null && SKILL_NAMES.has(parsed.name);
   return (

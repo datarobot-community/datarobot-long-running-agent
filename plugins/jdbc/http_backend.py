@@ -3,9 +3,10 @@ and ``POST /jdbcExecution/`` (writes), with ``{jdbcUrl, sql, maxRows, parameters
 A JDBC gateway workload speaks the same contract, so ``gateway:<name>`` will reuse this client
 with another base URL.
 
-- Raw ``httpx``, not ``dr.Client`` (whose retries would repeat a write). Nothing is retried:
-  a write whose outcome is unknown must be checked with a read, and a busy preview is the
-  model's call to repeat.
+- Raw ``httpx``, not ``dr.Client`` (whose retries would repeat a write). A write is retried
+  only on a connect error (nothing reached the server): one whose outcome is unknown must be
+  checked with a read. A preview, on its own client, retries transient errors with ``retry_transport``
+  (``context.retry_transport``); a slow one that fails past the retry budget is not run again.
 - The response has no truncation flag, so ``len(records) == maxRows`` counts as truncated.
 - 403 with ``Details:`` and no privilege wording is a rejected login (``JdbcAuthRejected``);
   a missing grant, an SQL error (400 ``SQL [``) and the rest become readable ``JdbcError``s.
@@ -22,6 +23,8 @@ import re
 from typing import Any, override
 
 import httpx
+
+from core.proxies import RetryTransportFactory, transports
 
 from .backends import Bind, Column, JdbcAuthRejected, JdbcError, Result
 from .sources import MAX_ROWS_LIMIT, Connection
@@ -57,20 +60,30 @@ class JdbcHttpBackend:
     # several statements under autocommit, so reads must pass sqlglot before they get here.
     verifies_reads = False
 
-    def __init__(self, base_url: str, token: str, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        retry_transport: RetryTransportFactory | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self._token = token
         self._transport = transport
-        self._http: httpx.AsyncClient | None = None
+        self._retry_transport = retry_transport
+        # One per route: EXECUTE's client retries connect errors only, as a write may have reached the database.
+        self._clients: dict[str, httpx.AsyncClient] = {}
 
-    @property
-    def _client(self) -> httpx.AsyncClient:
+    def _client(self, route: str) -> httpx.AsyncClient:
         # Opened on first use and again after aclose() (a later app lifespan reuses the plugin).
-        if self._http is None or self._http.is_closed:
-            self._http = httpx.AsyncClient(
-                transport=self._transport, headers={"Authorization": f"Bearer {self._token}"}
+        client = self._clients.get(route)
+        if client is None or client.is_closed:
+            routes = transports(self._retry_transport, connect_only=route == EXECUTE, test_transport=self._transport)
+            client = self._clients[route] = httpx.AsyncClient(
+                **routes, headers={"Authorization": f"Bearer {self._token}"}
             )
-        return self._http
+        return client
 
     @override
     def __repr__(self) -> str:
@@ -78,7 +91,7 @@ class JdbcHttpBackend:
 
     async def _post(self, conn: Connection, route: str, body: dict[str, Any]) -> httpx.Response:
         try:
-            response = await self._client.post(f"{self.base_url}{route}", json=body, timeout=TIMEOUTS[route])
+            response = await self._client(route).post(f"{self.base_url}{route}", json=body, timeout=TIMEOUTS[route])
         except httpx.HTTPError as exc:
             logger.warning("jdbc %s %s: %s", conn.source, route, type(exc).__name__)
             outcome = (
@@ -154,5 +167,5 @@ class JdbcHttpBackend:
         return None
 
     async def aclose(self) -> None:
-        if self._http is not None:
-            await self._http.aclose()
+        for client in self._clients.values():
+            await client.aclose()

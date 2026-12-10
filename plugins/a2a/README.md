@@ -6,23 +6,51 @@ dispatcher and client. It has two halves:
 - the [server](#server) serves this agent to other A2A clients;
 - the [client](#client) lets this agent delegate to remote A2A agents, as subagents.
 
-`a2a` in `PLUGINS` turns it on: it always serves, and calls remote agents only with
-`A2A_AGENTS`. `frontend/src/plugins/a2a/` adds one renderer, for `a2a_input_required`.
+`a2a` in `PLUGINS` turns it on: it always serves, and calls remote agents only when the
+`a2a` section of `workflow.yaml` lists `agents`. `frontend/src/plugins/a2a/` adds one renderer, for `a2a_input_required`.
 
 ## Configuration
 
-Set these environment variables to configure the plugin.
+Settings are the `a2a` section of `workflow.yaml`. Each key's env var overrides it; a list in env is JSON.
 
-| Env var | Default | Purpose |
-|---|---|---|
-| `A2A_NAME` / `A2A_DESCRIPTION` / `A2A_SKILLS` | The agent's name / generic / one `chat` skill | The agent card's name, description and skills (a JSON list of `{id, name, description, tags?, examples?}`) |
-| `A2A_PUBLIC_URL` | Derived per request (see Server) | The JSON-RPC URL the agent card advertises, e.g. `https://app.datarobot.com/api/v2/endpoints/workloads/<id>/a2a/` |
-| `A2A_TASK_TTL_DAYS` | `30` | Task records older than this are "not found", and deleted when read |
-| `A2A_AGENTS` | Empty (none) | Remote A2A agents to use as subagents: a JSON list of `{name, url \| card_url \| registry, description?, auth?}` |
-| `A2A_TIMEOUT` / `A2A_CARD_TIMEOUT` | `120` / `5` | Seconds per remote call, polling included; seconds for all startup card fetches together |
-| `A2A_EXTERNAL_ID` | Empty | The card's external identity extension (catalog id) |
-| `A2A_PUBLIC_CARD` / `A2A_PUBLIC_CARD_SKILLS` | Off / off | A caller without user identity gets the redacted card instead of 404; the redacted card keeps the skills (see Server) |
-| `XAA_*`, `IDP_AGENT_ID`, `IDP_AGENT_PRIVATE_KEY_JWK` | Empty | The card's XAA settings and the agent's Okta key for `auth: "xaa"`: [XAA settings](../../docs/concepts/xaa.md#settings) |
+```yaml
+a2a:
+  name: Travel desk
+  skills:
+    chat:
+      name: Chat
+      description: Answers questions
+  agents:
+    planner:
+      card_url: https://agents.example.com/planner/.well-known/agent-card.json
+      auth: xaa
+    travel:
+      auth: {kind: token, provider: travel}
+      registry: {workload_id: wl-1}
+```
+
+| Key | Env var | Default | Purpose |
+|---|---|---|---|
+| `name` / `description` | `A2A_NAME` / `A2A_DESCRIPTION` | The agent's name / generic | The agent card's name and description |
+| `skills` | `A2A_SKILLS` (JSON) | One `chat` skill | The agent card's skills by id: `{name?, description?, tags?, examples?}`; name, description and tags default to the id |
+| `public_url` | `A2A_PUBLIC_URL` | Derived per request (see Server) | The JSON-RPC URL the agent card advertises, e.g. `https://app.datarobot.com/api/v2/endpoints/workloads/<id>/a2a/` |
+| `external_id` | `A2A_EXTERNAL_ID` | Empty | The card's external identity extension (catalog id) |
+| `public_card` / `public_card_skills` | `A2A_PUBLIC_CARD` / `A2A_PUBLIC_CARD_SKILLS` | `false` / `false` | A caller without user identity gets the redacted card instead of 404; the redacted card keeps the skills (see Server) |
+| `task_ttl_days` | `A2A_TASK_TTL_DAYS` | `30` | Task records older than this are "not found", and deleted when read |
+| `agents` | `A2A_AGENTS` (JSON) | None | Remote A2A agents to use as subagents (see [Client](#client)) |
+| `agents.<name>` | `A2A_AGENTS_<NAME>_<KEY>` | | The subagent's name is the key: lowercase letters, digits and `_` |
+| `agents.<name>.url` / `card_url` / `registry` | | One required | The agent's A2A base URL, its card URL, or a registry id `{workload_id \| external_id \| deployment_id: id}` |
+| `agents.<name>.description` | | The card's | Used when the card has none |
+| `agents.<name>.auth` | | `none` | `none`, `datarobot`, `xaa`, or `{kind: token, provider, scopes?}` |
+| `timeout` / `card_timeout` | `A2A_TIMEOUT` / `A2A_CARD_TIMEOUT` | `120` / `5` | Seconds per remote call, polling included; seconds for all startup card fetches together |
+| `registry_cache_ttl` | `AGENT_CARD_REGISTRY_CACHE_TTL` | `86400` | Seconds an old registry card may be served when the registry fails; `0` turns caching off |
+| `registry_soft_cache_ttl` | `AGENT_CARD_REGISTRY_SOFT_CACHE_TTL` | The cache TTL | Seconds a registry card is reused without asking the registry |
+| `registry_timeout` | `AGENT_CARD_REGISTRY_TIMEOUT` | `30` | Seconds per registry request |
+| `registry_source` | `AGENT_CARD_REGISTRY_SOURCE` | `datarobot_endpoint` | `prefer_enclave`: `https://$DR_WORKLOAD_EXTERNAL_URL_HOST/api/v2` when that and `DR_WORKLOAD_EXTERNAL_URL_PREFIX` are set |
+| `registry_path` | `AGENT_CARD_REGISTRY_PATH` | `/agentCards/` | The registry path after the `/api/v2` base |
+
+`auth: xaa` also needs the agent's Okta key (`IDP_AGENT_ID`, `IDP_AGENT_PRIVATE_KEY_JWK`) and the
+`xaa` section: [XAA settings](../../docs/concepts/xaa.md#settings).
 
 ## Server
 
@@ -35,9 +63,13 @@ The agent card is at `/a2a/.well-known/agent-card.json`, and also at the workloa
 | Without, `A2A_PUBLIC_CARD` off (the default) | 404 `{"detail": "Not Found"}`, the same as for no agent; the reason is logged |
 | Without, `A2A_PUBLIC_CARD=true` | Redacted: no identity extensions, no skills unless `A2A_PUBLIC_CARD_SKILLS=true`; the auth and XAA blocks stay |
 
+Deployed, see [A public agent card](../../docs/guides/deployment.md#optional-a-public-agent-card).
+
 The JSON-RPC `agent/getAuthenticatedExtendedCard` (`GetExtendedAgentCard` in 1.0) returns the full
 card to a caller with user identity, and an error to one without. Locally there is no gateway, so
-another agent reaching this one has no identity: set `A2A_PUBLIC_CARD=true` there.
+another agent reaching this one has no identity: set `A2A_PUBLIC_CARD=true` there, for the local
+run only (`A2A_PUBLIC_CARD=true task dev`). In `.env` or `workflow.yaml` it makes the deployed card
+public too: `task deploy` reads the same settings.
 
 The card advertises JSON-RPC at
 `<scheme>://<host><prefix>/a2a/`, with `capabilities.streaming=true` and no push notifications:
@@ -46,7 +78,9 @@ The card advertises JSON-RPC at
 - A deployed request without `X-Forwarded-Prefix` didn't come through the edge. The Workload
   API's agent-card sync is one: it fetches the card from the container on the in-cluster host. The
   card then names `DATAROBOT_ENDPOINT`'s scheme and host plus `ROOT_PATH` (the workload prefix),
-  because that card is the one the agent-card registry stores.
+  because that card is the one the agent-card registry stores. In an Enclave that routes the
+  workload itself, `https://$DR_WORKLOAD_EXTERNAL_URL_HOST` plus `DR_WORKLOAD_EXTERNAL_URL_PREFIX`
+  instead: the Hub route doesn't serve it there.
 - Locally (no `ROOT_PATH`), the request's own scheme and host.
 - `A2A_PUBLIC_URL` overrides all three.
 
@@ -168,14 +202,16 @@ reply becomes the canceled task's artifact.
 
 ## Client
 
-`A2A_AGENTS` lists remote agents. Each becomes a deepagents subagent named after its entry, so
+`a2a.agents` lists remote agents. Each becomes a deepagents subagent named after its entry, so
 the main agent delegates with the standard `task` tool, and subagent attribution (the nested
 block in the UI, the history mirror) applies:
 
-```bash
-A2A_AGENTS='[{"name": "b", "url": "http://localhost:8096/a2a", "description": "Remote assistant B"},
-             {"name": "hr", "card_url": "https://…/a2a/.well-known/agent-card.json", "auth": "datarobot"},
-             {"name": "sales", "registry": {"workload_id": "<id>"}, "auth": "xaa"}]'
+```yaml
+a2a:
+  agents:
+    b: {url: http://localhost:8096/a2a, description: Remote assistant B}
+    hr: {card_url: https://…/a2a/.well-known/agent-card.json, auth: datarobot}
+    sales: {registry: {workload_id: <id>}, auth: xaa}
 ```
 
 - `url` is the agent's A2A base (its card is `<url>/.well-known/agent-card.json`), or give
@@ -194,7 +230,7 @@ A2A_AGENTS='[{"name": "b", "url": "http://localhost:8096/a2a", "description": "R
   `datarobot`, the caller's raw IdP token for `xaa` (the exchange needs the card). The token's
   `aud` is this agent, so whoever runs that URL can call this agent as the user until the token
   expires. It goes only to the configured URL, never to one from a card. A remote that checks the
-  audience (`IDP_AGENT_ID` at its gateway, or `XAA_CLAIM_VALIDATION`) answers 401. To keep the
+  audience (`IDP_AGENT_ID` at its gateway, or `xaa.claim_validation`) answers 401. To keep the
   token from the remote, use `registry` (it goes to DataRobot instead), or turn on the remote's
   public card (`A2A_PUBLIC_CARD`): the redacted card keeps the XAA block.
 - Each delegation is a new remote context, with no memory across `task` calls, like any
@@ -231,13 +267,7 @@ A2A_AGENTS='[{"name": "b", "url": "http://localhost:8096/a2a", "description": "R
 - The answer's entry must carry the id asked for. An entry has a primary id (deployment or
   workload) and may have an external id. The card is kept under both, so one fetch serves both.
 
-| Env var | Default | Purpose |
-|---|---|---|
-| `AGENT_CARD_REGISTRY_CACHE_TTL` | `86400` | Seconds an old card may be served when the registry fails; `0` turns caching off |
-| `AGENT_CARD_REGISTRY_SOFT_CACHE_TTL` | The cache TTL | Seconds a card is reused without asking the registry |
-| `AGENT_CARD_REGISTRY_TIMEOUT` | `30` | Seconds per registry request |
-| `AGENT_CARD_REGISTRY_SOURCE` | `datarobot_endpoint` | `prefer_enclave`: `https://$DR_WORKLOAD_EXTERNAL_URL_HOST/api/v2` when that and `DR_WORKLOAD_EXTERNAL_URL_PREFIX` are set |
-| `AGENT_CARD_REGISTRY_PATH` | `/agentCards/` | The path after the `/api/v2` base |
+The `registry_*` keys are in [Configuration](#configuration).
 
 ### Auth
 
@@ -287,8 +317,8 @@ them apart in a shared dev space:
 ```bash
 PLUGINS=a2a A2A_PUBLIC_CARD=true DEFAULT_USER=a2a-smoke-b \
   uv run uvicorn backend.main:app --port 8096
+# with a2a.agents {b: {url: http://localhost:8096/a2a}} in workflow.yaml
 PLUGINS=a2a AGENT_PROFILE=travel DEFAULT_USER=a2a-smoke-a \
-  A2A_AGENTS='[{"name": "b", "url": "http://localhost:8096/a2a", "description": "Remote assistant B"}]' \
   uv run uvicorn backend.main:app --port 8095
 uv run python -m tests.plugins.a2a.smoke --b http://localhost:8096 --a http://localhost:8095
 ```

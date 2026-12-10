@@ -22,7 +22,7 @@ from tests.plugins.mcp.test_mcp_auth_context import SECRET
 
 DR = CredentialSpec("token", "datarobot")
 PROBE = CredentialSpec("token", "probe")
-APP = EnvCredentials({"datarobot": "DATAROBOT_API_TOKEN"}, environ={"DATAROBOT_API_TOKEN": "app-token"})
+APP = EnvCredentials(environ={"DATAROBOT_ACCESS_TOKEN": "app-token"})
 
 
 class Asks:

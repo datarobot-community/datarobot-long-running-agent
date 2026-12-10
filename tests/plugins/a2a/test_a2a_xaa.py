@@ -20,23 +20,18 @@ from tests.backend.platform.test_credentials_run import raw
 from tests.fakes.a2a import StubA2AServer
 from tests.fakes.gateway import ok
 from tests.fakes.idp import (
+    AGENT_KEY,
     CUSTOM_AS,
     ISSUER,
     JWK,
     PARAMS,
     PRINCIPAL,
+    XAA_SECTION,
     FakeIdP,
-    use_agent_key,
     user_token,
 )
 from tests.fakes.runner_rig import CALLER, run
 from tests.plugins.a2a.test_a2a_client import APPROVAL, Hosts, delegate, gateway, services, sync_hosts  # noqa: F401 - fixtures
-
-
-@pytest.fixture(autouse=True)
-def clean_env(monkeypatch):
-    for name in ("IDP_AGENT_ID", "IDP_AGENT_PRIVATE_KEY_JWK", "PRINCIPAL_ID", "PRIVATE_JWK", "XAA_TOKEN_EXCHANGE_IMPL"):
-        monkeypatch.delenv(name, raising=False)
 
 
 def served(xaa: FlowParams | None = None, external_id: str | None = None, workload_id: str | None = None) -> dict:
@@ -72,9 +67,13 @@ def test_card_params_errors():
 
 # ── outbound ──
 async def test_delegation_exchanges_the_callers_token(services, gateway, monkeypatch, caplog):  # noqa: F811
-    use_agent_key(monkeypatch)
     stub, idp = StubA2AServer(xaa=PARAMS), FakeIdP()
-    s = services({"remote": stub}, agents=[{"name": "remote", "url": "http://remote.test/a2a", "auth": "xaa"}])
+    s = services(
+        {"remote": stub},
+        agents={"remote": {"url": "http://remote.test/a2a", "auth": "xaa"}},
+        sections={"xaa": XAA_SECTION},
+        **AGENT_KEY,
+    )
     s.rpc.transports["idp.test"] = httpx.ASGITransport(app=idp.app())
     token = user_token()
     gateway.script(delegate("remote"), ok("Done."))
@@ -115,9 +114,13 @@ async def test_card_fetched_on_first_use_with_the_idp_token(card_auth):
 async def test_delegation_without_an_idp_token_pauses_for_sign_in(services, gateway, monkeypatch):  # noqa: F811
     """No IdP token on the request or stored: the run pauses (``credential_required``, method
     ``signin``). The answer is a new request; with the token on it, the delegation goes on."""
-    use_agent_key(monkeypatch)
     stub, idp = StubA2AServer(xaa=PARAMS), FakeIdP()
-    s = services({"remote": stub}, agents=[{"name": "remote", "url": "http://remote.test/a2a", "auth": "xaa"}])
+    s = services(
+        {"remote": stub},
+        agents={"remote": {"url": "http://remote.test/a2a", "auth": "xaa"}},
+        sections={"xaa": XAA_SECTION},
+        **AGENT_KEY,
+    )
     s.rpc.transports["idp.test"] = httpx.ASGITransport(app=idp.app())
     thread = str(uuid.uuid4())
     gateway.script(delegate("remote"), ok("Done."))
@@ -138,9 +141,13 @@ async def test_delegation_without_an_idp_token_pauses_for_sign_in(services, gate
 
 async def test_sign_in_answered_without_a_token_is_an_error_result(services, gateway, monkeypatch):  # noqa: F811
     """Asked once: an answer that still brings no token ends the call with an error, not a loop."""
-    use_agent_key(monkeypatch)
     stub = StubA2AServer(xaa=PARAMS)
-    s = services({"remote": stub}, agents=[{"name": "remote", "url": "http://remote.test/a2a", "auth": "xaa"}])
+    s = services(
+        {"remote": stub},
+        agents={"remote": {"url": "http://remote.test/a2a", "auth": "xaa"}},
+        sections={"xaa": XAA_SECTION},
+        **AGENT_KEY,
+    )
     thread = str(uuid.uuid4())
     gateway.script(delegate("remote"), ok("Done."))
     (interrupt,) = (await run(s, thread, "go")).interrupts()
@@ -149,20 +156,25 @@ async def test_sign_in_answered_without_a_token_is_an_error_result(services, gat
     assert second.finished and not second.interrupts() and stub.auth == []
 
 
-def test_xaa_agent_needs_the_agent_key(services):  # noqa: F811
+def test_xaa_agent_needs_the_agent_key_and_section(services, monkeypatch):  # noqa: F811
+    agents = {"remote": {"url": "http://remote.test/a2a", "auth": "xaa"}}
     with pytest.raises(ValueError, match="IDP_AGENT_ID"):
-        services(
-            {"remote": StubA2AServer()}, agents=[{"name": "remote", "url": "http://remote.test/a2a", "auth": "xaa"}]
-        )
+        services({"remote": StubA2AServer()}, agents=agents, sections={"xaa": XAA_SECTION})
+    with pytest.raises(ValueError, match="the xaa section"):
+        services({"remote": StubA2AServer()}, agents=agents, **AGENT_KEY)
 
 
 async def test_approval_without_the_token_uses_the_stored_one(services, gateway, monkeypatch):  # noqa: F811
     """Started over A2A with the user's IdP token, paused by the remote, approved from the browser
     (no IdP token): the resume exchanges the token stored with the thread. Gone once it completes."""
-    use_agent_key(monkeypatch)
-    monkeypatch.setenv("SESSION_SECRET_KEY", "s" * 32)
     stub, idp = StubA2AServer(xaa=PARAMS, script=[("input-required", [APPROVAL]), ("completed", "Sent.")]), FakeIdP()
-    s = services({"remote": stub}, agents=[{"name": "remote", "url": "http://remote.test/a2a", "auth": "xaa"}])
+    s = services(
+        {"remote": stub},
+        agents={"remote": {"url": "http://remote.test/a2a", "auth": "xaa"}},
+        sections={"xaa": XAA_SECTION},
+        session_secret_key="s" * 32,
+        **AGENT_KEY,
+    )
     s.rpc.transports["idp.test"] = httpx.ASGITransport(app=idp.app())
     token, thread = user_token(), str(uuid.uuid4())
     gateway.script(delegate("remote"), ok("Done."))
@@ -177,10 +189,14 @@ async def test_approval_without_the_token_uses_the_stored_one(services, gateway,
 
 
 async def test_a_rejected_token_is_dropped_and_the_next_delegation_exchanges_again(services, gateway, monkeypatch):  # noqa: F811
-    use_agent_key(monkeypatch)
     stub, idp = StubA2AServer(xaa=PARAMS, reject_rpc=1), FakeIdP()
     idp.expires_in = 600
-    s = services({"remote": stub}, agents=[{"name": "remote", "url": "http://remote.test/a2a", "auth": "xaa"}])
+    s = services(
+        {"remote": stub},
+        agents={"remote": {"url": "http://remote.test/a2a", "auth": "xaa"}},
+        sections={"xaa": XAA_SECTION},
+        **AGENT_KEY,
+    )
     s.rpc.transports["idp.test"] = httpx.ASGITransport(app=idp.app())
     caller = Caller("ada", "user:ada", headers={EXTERNAL_HEADER: user_token()})
     gateway.script(delegate("remote", "c1"), delegate("remote", "c2"), ok("Done."))

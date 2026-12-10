@@ -7,6 +7,10 @@ its body (``runtime.context.credential(spec)``) instead of declaring it with
 ``requires_credential`` (the middleware would resolve a declared spec before the tool runs).
 ``CredentialNeeded`` / ``CredentialUnavailable`` raised here still reach ``CredentialMiddleware``.
 
+A caller with no credential clones anonymously, so public repos need no token. Only when the
+host then refuses (auth or not found) does the credential's own error reach the middleware,
+which asks the user or reports it.
+
 An authentication failure raises ``CredentialRejected`` (no detail, so no git output reaches
 the exception or spans): the middleware invalidates and retries, then reports or asks the
 user. Every other failure is a redacted error string; no raw exception escapes.
@@ -24,7 +28,8 @@ from collections.abc import Sequence
 from langchain.tools import ToolRuntime
 from langchain_core.tools import BaseTool, tool
 
-from core.credentials import CredentialRejected, CredentialSpec
+from core.credentials import CredentialRejected, CredentialSpec, CredentialUnavailable
+from core.progress import report_progress
 
 from .cache import RepoCache, RepoRef, allowed, validate_ref
 from .gitcmd import GitError
@@ -34,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 def make_clone_repo(cache: RepoCache, spec: CredentialSpec, globs: Sequence[str], route: str = "/repos/") -> BaseTool:
     globs = tuple(globs)
+    limit = f"{cache.max_file_bytes / (1024 * 1024):g} MB"
 
     @tool
     async def clone_repo(repo: str, runtime: ToolRuntime, ref: str | None = None) -> str:
@@ -56,10 +62,22 @@ def make_clone_repo(cache: RepoCache, spec: CredentialSpec, globs: Sequence[str]
         caller = getattr(context, "caller", None)
         if context is None or caller is None:
             return "Error: no caller for this run, so no repository can be cloned."
-        credential = await context.credential(spec)  # CredentialNeeded etc. reach the middleware
+        missing: CredentialUnavailable | None = None
         try:
-            tree, sha = await cache.ensure(caller.scope, target, credential.token, git_ref)
+            credential = await context.credential(spec)
+        except CredentialUnavailable as exc:
+            credential, missing = None, exc
+        try:
+            tree, sha = await cache.ensure(
+                caller.scope,
+                target,
+                credential.token if credential else None,
+                git_ref,
+                on_progress=lambda text: report_progress(runtime.tool_call_id, text),
+            )
         except GitError as exc:
+            if missing is not None and exc.kind in ("auth", "not_found"):
+                raise missing from None
             if exc.kind == "auth":
                 raise CredentialRejected(spec, credential=credential) from None
             logger.info("clone_repo %s failed: %s", target.full_name, exc.kind)
@@ -78,7 +96,9 @@ def make_clone_repo(cache: RepoCache, spec: CredentialSpec, globs: Sequence[str]
         path = f"{route}{target.owner}/{tree.name}/"  # keyed by commit: what is there is ``sha``
         return (
             f"Cloned {target.full_name}{f' ({git_ref})' if git_ref else ''} at {sha} -> {path} "
-            "(read-only; this path always holds this commit; use ls, read_file, glob and grep there)"
+            f"(read-only; this path always holds this commit, without files over {limit}; "
+            "use ls, read_file, glob and grep there)"
         )
 
+    clone_repo.description += f"\n\nOnly these repositories (owner/name globs) can be cloned: {', '.join(globs)}."
     return clone_repo

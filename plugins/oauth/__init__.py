@@ -6,21 +6,18 @@ MemoryDocStore; tools declare ``requires_credential(CredentialSpec("token", "<pr
 base ``CredentialMiddleware`` pauses with ``credential_required`` (``acquire.method: oauth``)
 when the user hasn't connected. The browser half is ``frontend/src/plugins/oauth/``.
 
-``OAUTH_PROVIDERS`` must name a provider. Plugin settings: ``OAUTH_REDIRECT_URI``
-(otherwise ``<public app URL>/api/oauth/callback``), ``OAUTH_PROVIDER_NAMES``
-(``github=GitHub``; otherwise the platform's names), ``OAUTH_EXAMPLE_TOOLS=true`` (the example
-``list_github_repos`` tool, with a ``github`` provider; ``GITHUB_API_URL``).
+Its providers are the core ``oauth.providers`` of workflow.yaml, which must name one; each
+provider's ``display_name`` is what the UI shows (otherwise the platform's name). Its other keys are
+in the same section (``core.config.OAuthConfig``).
 """
 
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
-from core.config import parse_mapping
 from core.hooks import PluginContext, hookimpl
 
 from .connections import DisplayNames
@@ -39,55 +36,59 @@ class OAuthPlugin:
     def __init__(
         self,
         *,
-        redirect_uri: str | None = None,
-        provider_names: str | None = None,
-        example_tools: bool | None = None,
-        github_api_url: str | None = None,
         github_transport: httpx.AsyncBaseTransport | None = None,  # tests: an httpx transport for the GitHub API
     ) -> None:
-        env = os.getenv
-        self.redirect_uri = redirect_uri or env("OAUTH_REDIRECT_URI") or None
-        self.names = parse_mapping(provider_names if provider_names is not None else env("OAUTH_PROVIDER_NAMES", ""))
-        self.example_tools = example_tools if example_tools is not None else env("OAUTH_EXAMPLE_TOOLS", "") == "true"
-        self.github_api_url = github_api_url or env("GITHUB_API_URL", "https://api.github.com")
         self.github_transport = github_transport
 
     def _providers(self, context: PluginContext) -> dict[str, str]:
-        return parse_mapping(context.settings.oauth_providers)
+        """``{name: provider id}``. Every hook starts here, so no providers fails startup."""
+        ids: dict[str, str] = context.settings.oauth.ids
+        if not ids:
+            raise ValueError(
+                "The oauth plugin needs oauth.providers in workflow.yaml, such as"
+                " {github: {id: <DataRobot OAuth provider id>}}"
+            )
+        return ids
 
     @hookimpl
     def app_router(self, context: PluginContext):
-        if not self._providers(context):
-            return None
+        self._providers(context)
         if context.store is None:
             raise RuntimeError("The oauth plugin needs the app's store")
         redact_callback_in_access_log()  # the callback URL carries the code and state
         return build_router(
             context.store,
-            DisplayNames(self.names),
+            DisplayNames({p.name: p.display_name for p in context.settings.oauth.providers.values() if p.display_name}),
             root_path=context.settings.root_path,
-            redirect_uri=self.redirect_uri,
+            redirect_uri=context.settings.oauth.redirect_uri,
             caller=context.caller or no_caller,
         )
 
     @hookimpl
     def agent_tools(self, context: PluginContext) -> list[BaseTool]:
-        if not (self.example_tools and "github" in self._providers(context)):
+        if not ("github" in self._providers(context) and context.settings.oauth.example_tools):
             return []
         from .tools import github_tools
 
-        return github_tools(self.github_api_url, self.github_transport)
+        return github_tools(
+            context.settings.oauth.github_api_url, self.github_transport, retry_transport=context.retry_transport
+        )
 
     @hookimpl
     def app_client_config(self, context: PluginContext) -> dict[str, dict[str, Any]]:
-        if not (providers := self._providers(context)):
-            return {}
-        return {"oauth": {"providers": [{"name": n, "displayName": self.names.get(n, n)} for n in providers]}}
+        self._providers(context)
+        return {
+            "oauth": {
+                "providers": [
+                    {"name": p.name, "displayName": p.display_name or p.name}
+                    for p in context.settings.oauth.providers.values()
+                ]
+            }
+        }
 
     @hookimpl
     def app_lifespan(self, context: PluginContext):
-        if not (providers := self._providers(context)):
-            return None
+        providers = self._providers(context)
 
         @asynccontextmanager
         async def lifespan() -> AsyncGenerator[None]:
@@ -100,6 +101,4 @@ class OAuthPlugin:
 
 def plugin() -> OAuthPlugin:
     """The plugin object ``PLUGINS=oauth`` loads (``backend.extensions.load_plugins``)."""
-    if not parse_mapping(os.getenv("OAUTH_PROVIDERS", "")):
-        raise ValueError("oauth needs OAUTH_PROVIDERS, such as github=<DataRobot OAuth provider id>")
     return OAuthPlugin()

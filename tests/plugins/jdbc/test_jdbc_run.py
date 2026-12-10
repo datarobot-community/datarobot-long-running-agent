@@ -1,26 +1,27 @@
 """The JDBC plugin end to end: AgentRunner.run with the fake Gateway and Memory Service, a seeded
-DuckDB source (tests/plugins/jdbc/seed.sql) and, for the static-credential case, the fake DataRobot
+DuckDB source (plugins/jdbc/demo.sql) and, for the static-credential case, the fake DataRobot
 JDBC routes (tests/fakes/jdbc.py)."""
 
 from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
 from typing import Any, cast
 
 import httpx
 import pytest
 
-from plugins.jdbc import JdbcPlugin
+from backend.server.factory import build_services
+from plugins.jdbc import DEMO_SEED, JdbcPlugin
 from plugins.jdbc.backends import JdbcError
 from tests.backend.platform.test_credentials_run import _decoded
+from tests.backend.test_plugin_host import PLUGIN_ENV
+from tests.conftest import fake_settings
 from tests.fakes.gateway import FakeGateway, ok, tool_call, tool_calls
 from tests.fakes.jdbc import PREVIEW, FakeJdbcRoutes
-from tests.fakes.runner_rig import CALLER, Rig, install, run
-from tests.plugins.test_plugin_store import PLUGIN_ENV
+from tests.fakes.runner_rig import CALLER, FAST, Rig, install, run
 
-SEED = str(Path(__file__).with_name("seed.sql"))
+SEED = str(DEMO_SEED)
 JDBC_TOOLS = {"list_sources", "list_tables", "describe_table", "sql_query", "sql_execute"}
 UPDATE = "UPDATE orders SET status = ? WHERE status = ?"
 
@@ -55,8 +56,10 @@ class Started:
     """Services with a JdbcPlugin; ``executes`` counts backend writes per source."""
 
     def __init__(self, rig: Rig, sources: dict[str, Any], **overrides: Any) -> None:
-        self.plugin = JdbcPlugin(sources=sources, transport=overrides.pop("transport", None))
-        self.services = rig.services((self.plugin,), **overrides)
+        self.plugin = JdbcPlugin(transport=overrides.pop("transport", None))
+        values = {**FAST, **rig.overrides, **overrides, "jdbc": {"sources": sources}}
+        self.services = build_services(fake_settings([self.plugin], **values), [self.plugin])
+        rig.built.append(self.services)
         kit = self.plugin._toolkit
         assert kit is not None
         self.kit = kit

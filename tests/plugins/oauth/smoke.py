@@ -1,9 +1,12 @@
 """End-to-end check of the OAuth plugin against a running app and the mock providers service.
 
     uv run uvicorn tests.plugins.oauth.mock_server:app --port 8766
-    OAUTH_PROVIDERS=github=mock-github OAUTH_ENDPOINT=http://localhost:8766/api/v2 OAUTH_EXAMPLE_TOOLS=true \\
+    OAUTH_ENDPOINT=http://localhost:8766/api/v2 OAUTH_EXAMPLE_TOOLS=true \\
         GITHUB_API_URL=http://localhost:8766 uv run uvicorn backend.main:app --port 8765 2>&1 | tee app.log
     uv run python -m tests.plugins.oauth.smoke http://localhost:8765 --mock http://localhost:8766 [--app-log app.log]
+
+with ``PLUGINS=oauth`` and ``oauth: {providers: [{name: github, id: mock-github}]}`` in the
+profile's ``workflow.yaml``.
 
 Flow: disconnect -> ask for repos (credential_required, acquire oauth) -> consent at the mock
 (the popup's part, done with redirects) -> connected with an account -> resume with

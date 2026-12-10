@@ -122,7 +122,7 @@ async def test_unknown_provider_404(rig):
 
 
 async def test_routes_503_when_platform_oauth_is_not_in_the_chain(oauth_app):
-    rig = oauth_app(credential_resolvers="env,headers")
+    rig = oauth_app(sections={"credentials": {"resolvers": ["env", "headers"]}})
     assert rig.platform is None
     assert (await rig.call("GET", "/api/oauth/providers")).status_code == 503
 

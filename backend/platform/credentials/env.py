@@ -20,8 +20,7 @@ def env_name(*parts: str) -> str:
 
 
 class EnvCredentials:
-    """``token``: ``mapping[provider]`` or ``<PROVIDER>_ACCESS_TOKEN``; other kinds:
-    ``<PROVIDER>_<FIELD>`` per field (``mapping["<provider>.<field>"]`` overrides one).
+    """``token``: ``<PROVIDER>_ACCESS_TOKEN``; other kinds: ``<PROVIDER>_<FIELD>`` per field.
     Every field must be set, else ``None``. Token providers in ``exclude`` are never served
     (``STRICT_IDENTITY``: a shared token must not stand in for a per-user one)."""
 
@@ -29,18 +28,14 @@ class EnvCredentials:
 
     def __init__(
         self,
-        mapping: Mapping[str, str] | None = None,
         environ: Mapping[str, str] | None = None,
         exclude: Iterable[str] = (),
     ) -> None:
-        self.mapping: dict[str, str] = dict(mapping or {})
         self.environ = os.environ if environ is None else environ
         self.exclude = frozenset(exclude)
 
     def _var(self, spec: CredentialSpec, field: str) -> str:
-        if spec.kind == "token" and spec.name in self.mapping:
-            return self.mapping[spec.name]
-        return self.mapping.get(f"{spec.name}.{field}") or env_name(spec.name, field)
+        return env_name(spec.name, field)
 
     def _values(self, spec: CredentialSpec) -> dict[str, str] | None:
         fields = spec.field_names()

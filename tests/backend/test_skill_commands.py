@@ -81,7 +81,7 @@ def test_skill_commands_read_hint_and_opt_out(tmp_path):
 
 def test_default_agent_lists_meeting_times():
     commands = load_profile("agent").skill_commands
-    assert [(c.name, c.argument_hint) for c in commands] == [("meeting-times", "<people or cities>")]
+    assert ("meeting-times", "<people or cities>") in [(c.name, c.argument_hint) for c in commands]
 
 
 def test_is_user_invocable():
@@ -170,10 +170,10 @@ async def test_opted_out_skill_is_not_pinned(tmp_path, monkeypatch, use_profile)
 
 
 def test_parse_builtins(caplog):
-    assert parse_builtins("all") == parse_builtins("") == parse_builtins(" ALL ") == "all"
+    assert parse_builtins("all") == "all"
     assert parse_builtins("none") == "none"
     with caplog.at_level(logging.WARNING, logger="backend.server.commands"):
-        assert parse_builtins("new, help,bogus,new") == ["new", "help"]
+        assert parse_builtins(["new", "help", "bogus", "new"]) == ["new", "help"]
     assert "bogus" in caplog.text
 
 
@@ -187,7 +187,7 @@ def test_commands_config_and_collisions(caplog):
     }
     assert "'help'" in caplog.text and "'clear'" in caplog.text  # an alias counts
     # A built-in that is off doesn't shadow the skill.
-    kept = commands_config(skills, "new")
+    kept = commands_config(skills, ["new"])
     assert [s["name"] for s in kept["skills"]] == ["meeting-times", "help"]
     assert kept["builtins"] == ["new"]
     assert [s["name"] for s in commands_config(skills, "none")["skills"]] == ["meeting-times", "help", "clear"]

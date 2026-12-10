@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
+from tests.backend.test_plugin_host import PLUGIN_ENV
 from tests.fakes.gateway import FakeGateway
 from tests.fakes.runner_rig import Rig, install
-from tests.plugins.test_plugin_store import PLUGIN_ENV
 
 
 @pytest.fixture

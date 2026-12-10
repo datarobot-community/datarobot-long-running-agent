@@ -14,7 +14,9 @@ task dev                # backend on :8765 with reload, the Vite dev server on :
 
 `dr start` checks the tools in `.datarobot/cli/versions.yaml`, then runs `task start`, which runs
 `dr dotenv setup --if-needed`, `dr dotenv update` (a fresh token from your `dr` login, so an
-expired one in `.env` is replaced), `task install` and `task infra:up:dev`, which has Pulumi
+expired one in `.env` is replaced), `task check:contract` (the target DataRobot has the APIs and
+flags the template needs: [API contract](../reference/api-contract.md)), `task install` and
+`task infra:up:dev`, which has Pulumi
 create the dev use case and memory space and writes their ids to `.env`
 ([Resources](../concepts/resources.md)). `dr dotenv setup` asks the questions in
 `.datarobot/cli/*.yml` (LLM model, Mem0, the Pulumi passphrase) and takes
@@ -22,7 +24,7 @@ create the dev use case and memory space and writes their ids to `.env`
 `.env` is incomplete; run `dr dotenv setup` to answer again. For a scripted setup, run
 `dr dotenv setup --yes` first: it takes the defaults.
 
-`task dev` and `task smoke` load `.env`. The backend doesn't read `.env` itself, so to run the
+`task dev` and `task e2e` load `.env`. The backend doesn't read `.env` itself, so to run the
 commands below by hand, export it first:
 
 ```bash
@@ -56,13 +58,13 @@ of the deployed app.
 
 To run each part yourself:
 
-The Python project is at the repo root. `uv sync --all-extras` installs `backend`, your agent (`agent/`)
+The Python project is at the repo root. `uv sync` installs `backend`, your agent (`agent/`)
 and the examples (`examples/`) as one editable project, so `uv run` works from the root or any
 subdirectory, with no `PYTHONPATH`:
 
 ```bash
-# Backend
-uv sync --all-extras
+# Backend, with the libraries of the plugins in PLUGINS
+task install:backend
 uv run uvicorn backend.main:app --port 8765
 
 # Frontend dev server (proxies /api to :8765)
@@ -92,21 +94,29 @@ The backend tests run offline, against fakes of the LLM Gateway and Memory Servi
 
 ## E2E
 
-`task smoke` runs `tests/e2e`, pytest cases over HTTP with a real model. `test_agent.py` runs
-against a running backend: chat, pause on approval, approve, check the saved history, delegate to
-a subagent, delete a thread, answer over chat completions (plain and streamed) and A2A, and on a
-deployed backend, the page with its app config.
+`task e2e` runs `tests/e2e`: pytest cases over HTTP with a real model. `test_agent.py` runs against a running
+backend: chat, pause on approval, approve, check the saved history, delegate to a subagent, delete
+a thread, answer over chat completions (plain and streamed), find a run's trace in DataRobot, and
+on a deployed backend, the page with its app config.
 `test_credentials.py` starts its own server and checks credential pauses. `test_restart.py`, with
 a local `E2E_URL` only, starts its own backend, kills it at an approval and approves on a new one,
-which resumes the run from the Memory Service. `task test` doesn't collect them, and they skip when
-`E2E_URL` is unset.
+which resumes the run from the Memory Service. `test_plugin_guardrails.py`, with `E2E_GUARDRAILS=1`
+and guardrails in the backend's `PLUGINS`, checks the guard reply and the moderation metrics. `test_plugin_mcp.py`, with `E2E_MCP=1` and mcp in
+`PLUGINS`, has the agent call a Global MCP tool. `test_plugin_jdbc.py`, with `E2E_JDBC=1` and jdbc in
+`PLUGINS`, has it query the demo source. `test_plugin_git_repos.py`, with `E2E_GIT_REPOS=1` and git_repos in
+`PLUGINS`, has it clone a large public repo with no token, read a file and report progress. `test_plugin_mem0.py`, with `E2E_MEM0=1` and mem0 in `PLUGINS`,
+has it recall in a new thread a fact told in another. `test_plugin_a2a.py`, with `E2E_A2A=1` and a2a in
+`PLUGINS`, fetches the agent card and sends `message/send` to the URL it advertises.
+`task test` collects none of them, and the HTTP cases skip when `E2E_URL` is unset.
 
 ```bash
-task smoke                                    # against http://localhost:8765
-task smoke -- -k approval                     # any pytest args
-E2E_PAUSE=1 task smoke -- -k approval         # restart the backend at the approval, then press Enter
-E2E_A2A=1 task smoke                          # the backend serves A2A; the A2A case skips without it
-task smoke URL=https://...
+task e2e                                    # against http://localhost:8765
+task e2e -- -k approval                     # any pytest args
+E2E_PAUSE=1 task e2e -- -k approval         # restart the backend at the approval, then press Enter
+E2E_A2A=1 task e2e                          # the backend serves A2A; the A2A case skips without it
+E2E_TRACES=1 task e2e                       # the backend runs with OTEL_TRACES_ENABLED=true; the trace case skips without it
+E2E_PLANNER=<subagent> task e2e -- -k planner_delegation  # a migrated agent's subagent, asked by name
+task e2e URL=https://...
 ```
 
 Machine callers through the DataRobot edge use an API key: `E2E_TOKEN`, or `DATAROBOT_API_TOKEN`

@@ -4,7 +4,8 @@ Gives the agent one family of SQL tools over the data sources you configure. The
 source; it never sees URLs, passwords or tokens. Credentials are resolved per caller, so each
 user's own database grants apply.
 
-`jdbc` in `PLUGINS` turns it on, and it needs `JDBC_SOURCES`. It has no browser part.
+`jdbc` in `PLUGINS` turns it on. With no `jdbc` section in `workflow.yaml` it has one source,
+`demo`: an in-process DuckDB with made-up customers and orders (`plugins/jdbc/demo.sql`). It has no browser part.
 
 ## Tools
 
@@ -15,7 +16,7 @@ The plugin adds these tools:
 | `list_sources()` | Names, descriptions, read and write availability, and whether the caller is connected. Never pauses |
 | `list_tables(source, schema?, like?)` / `describe_table(source, table)` | The catalog, through `information_schema` |
 | `sql_query(source, sql, bind?, max_rows?)` | One read |
-| `sql_execute(source, sql, bind?)` | One write. Offered only when a source configures `write`, and only for those sources. Never retried |
+| `sql_execute(source, sql, bind?)` | One write. Offered only when a source configures `write`, and only for those sources. Retried only on a failed connect, never once it may have run |
 
 ### Reads
 
@@ -29,7 +30,7 @@ The plugin adds these tools:
   `sql_execute`.
 - Rows are capped at the source's `max_rows` (10,000 at most).
 - The result shows column types and up to 50 rows. A larger result is saved as
-  `/results/<call id>.csv` in the agent's filesystem (capped at `JDBC_RESULT_MAX_BYTES`), and the
+  `/results/<call id>.csv` in the agent's filesystem (capped at `result_max_bytes`), and the
   tool returns the path, for `read_file` or a later step.
 
 ### Writes
@@ -69,42 +70,50 @@ it fails closed if the tokenizer errors.
 
 ## Configuration
 
-Set these environment variables to configure the plugin.
-
-| Env var | Default | Purpose |
-|---|---|---|
-| `JDBC_SOURCES` | Required | The sources, as JSON, YAML, or the path of a `.json` or `.yaml` file |
-| `JDBC_RESULT_MAX_BYTES` | `1000000` | Cap on the CSV a large `sql_query` result is saved as. It lives in graph state, so it is checkpointed |
-
-Relative `seed` and DuckDB paths resolve against the config file's directory, or the working
-directory for inline config.
+The sources go in `workflow.yaml`:
 
 ```yaml
-demo:                                # local prototyping, no DataRobot connection
-  display_name: Demo
-  backend: duckdb                    # in process; url is a file path or :memory:
-  url: ":memory:"
-  seed: tests/plugins/jdbc/seed.sql        # run on every first open of the source
-  credentials: {kind: none}
-  write: {approval: impact}
-  max_rows: 500
-  description: Demo orders and customers.
-sales:                               # DataRobot's /jdbcDataPreview/ and /jdbcExecution/
-  display_name: Sales (Postgres)
-  backend: datarobot
-  url: jdbc:postgresql://db.example.com:5432/sales
-  credentials: {kind: static, name: sales_pg}     # env: SALES_PG_USER, SALES_PG_PASSWORD
-  parameters: {user: "{credential.user}", password: "{credential.password}", sslmode: require}
-  description: Orders and invoices; schema public.
-warehouse:
-  backend: datarobot
-  url: jdbc:snowflake://acme.snowflakecomputing.com/?warehouse=WH&db=SALES
-  credentials: {kind: oauth, provider: snowflake}  # an OAUTH_PROVIDERS name
-  parameters: {authenticator: oauth, token: "{credential.access_token}"}
-  write: {approval: sql}
+jdbc:
+  sources:
+    demo:                       # local prototyping, no DataRobot connection
+      display_name: Demo
+      backend: duckdb                  # in process; url is a file path or :memory:
+      url: ":memory:"
+      seed: plugins/jdbc/demo.sql      # run on every first open of the source
+      credentials: {kind: none}
+      write: {approval: impact}
+      max_rows: 500
+      description: Demo orders and customers.
+    sales:                      # DataRobot's /jdbcDataPreview/ and /jdbcExecution/
+      display_name: Sales (Postgres)
+      url: jdbc:postgresql://db.example.com:5432/sales
+      credentials: {kind: static, name: sales_pg}   # env: SALES_PG_USER, SALES_PG_PASSWORD
+      parameters: {user: "{credential.user}", password: "{credential.password}", sslmode: require}
+      description: Orders and invoices; schema public.
+    warehouse:
+      url: ${WAREHOUSE_JDBC_URL}
+      credentials: {kind: oauth, provider: snowflake}  # an oauth.providers name
+      parameters: {authenticator: oauth, token: "{credential.access_token}"}
+      write: {approval: sql}
 ```
 
-A source without `write` is read-only. Its `description` tells the model when to use it.
+Each key's env var overrides it; a list in env is JSON.
+
+| Key | Env var | Default | Purpose |
+|---|---|---|---|
+| `sources` | `JDBC_SOURCES` (JSON) | `demo`; not empty | The sources, by name |
+| `sources.<name>` | `JDBC_SOURCES_<NAME>_<KEY>` | | The name the model uses is the key: lowercase letters, digits and `_` |
+| `sources.<name>.backend` | | `datarobot` | `datarobot` or `duckdb` |
+| `sources.<name>.url` | | Required | A JDBC URL (`datarobot`), or a file path or `:memory:` (`duckdb`) |
+| `sources.<name>.display_name` / `description` | | name / empty | What `list_sources` shows; `description` tells the model when to use the source |
+| `sources.<name>.credentials` | | `{kind: none}` | See [Credentials](#credentials) |
+| `sources.<name>.parameters` | | none | JDBC properties, with `{credential.<field>}` templates |
+| `sources.<name>.write` | | none | `{approval: impact \| sql \| none}`, or `true` for `impact` |
+| `sources.<name>.max_rows` | | `1000` | Rows per read, 1 to 10,000 |
+| `sources.<name>.seed` | | none | SQL run on first open (`duckdb` only) |
+| `result_max_bytes` | `JDBC_RESULT_MAX_BYTES` | `1000000` | Cap on the CSV a large `sql_query` result is saved as. It lives in graph state, so it is checkpointed |
+
+Relative `seed` and DuckDB paths resolve against the working directory.
 
 ### Credentials
 
@@ -113,7 +122,7 @@ JDBC-specific providers, and the tools don't know whether a credential is shared
 
 | `credentials.kind` | `CredentialSpec` | Resolved by |
 |---|---|---|
-| `static` | `basic` (`user`, `password`), or `fields` with `fields: [a, b]` | `env`: `<NAME>_USER` and `<NAME>_PASSWORD` (`<NAME>_<FIELD>`), where `<NAME>` is the block's `name`, else the source key. `CREDENTIAL_ENV` (`<name>.<field>=VAR`) overrides |
+| `static` | `basic` (`user`, `password`), or `fields` with `fields: [a, b]` | `env`: `<NAME>_USER` and `<NAME>_PASSWORD` (`<NAME>_<FIELD>`), where `<NAME>` is the block's `name`, else the source's |
 | `oauth` | `token` with `provider` | `headers` or `platform_oauth`. With no grant, the run pauses with `credential_required` (the OAuth plugin's consent), and the call resumes once |
 | `none` | None | DuckDB, or a URL that needs nothing |
 
@@ -122,12 +131,13 @@ spec produces only `access_token`.
 
 ### Startup checks
 
-Startup fails fast, naming keys but never values, on:
+Startup fails fast with `jdbc.sources[<name>]: ...`, naming keys but never values, on:
 
 - an unknown backend;
 - a `parameters` template that doesn't parse;
 - a `{credential.<field>}` the spec doesn't produce;
-- an unknown OAuth provider (when `OAUTH_PROVIDERS` is set);
+- a missing, duplicate or non-identifier source `name`;
+- an unknown OAuth provider (when `oauth.providers` is set);
 - a URL the backend doesn't take: `jdbc:` for `datarobot`, a path or `:memory:` for `duckdb`.
 
 Whether a mapping works needs a real credential, so it is proven on first use. A rejected login
@@ -141,7 +151,8 @@ Each source runs on one of two backends.
 
 - **`datarobot`** posts `{jdbcUrl, sql, maxRows, parameters, bindParams}` to DataRobot's
   `/jdbcDataPreview/` (reads) and `/jdbcExecution/` (writes) with `DATAROBOT_API_TOKEN`. It uses
-  raw httpx and retries nothing. A result with `len(records) == maxRows` counts as truncated.
+  raw httpx: a read retries transient errors, a write only a failed connect. A result with
+  `len(records) == maxRows` counts as truncated.
   Connection parameters are never logged. Binds need DataRobot API 2.46. App-scoped keys may be
   refused on `/jdbcExecution/`.
 - **`duckdb`** runs in process with no driver or JVM. After the seed, it is locked down (no file,
@@ -152,10 +163,10 @@ Each source runs on one of two backends.
 
 With a DuckDB source (needs LLM Gateway credentials):
 
+With the `demo` source above in `workflow.yaml`, from the repo root:
+
 ```bash
-PLUGINS=jdbc JDBC_SOURCES='{"demo": {"display_name": "Demo", "backend": "duckdb", "url": ":memory:", "seed": "tests/plugins/jdbc/seed.sql",
-  "credentials": {"kind": "none"}, "write": {"approval": "impact"}, "max_rows": 500, "description": "Demo orders"}}' \
-  uv run uvicorn backend.main:app --port 8765
+PLUGINS=jdbc uv run uvicorn backend.main:app --port 8765
 uv run python -m tests.plugins.jdbc.smoke http://localhost:8765
 ```
 

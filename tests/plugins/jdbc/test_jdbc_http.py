@@ -8,9 +8,13 @@ import httpx
 import pytest
 
 from backend.platform.credentials import Credential
+from backend.server.factory import build_services
+from plugins.jdbc import JdbcPlugin
 from plugins.jdbc.backends import JdbcAuthRejected, JdbcError, build_backends
 from plugins.jdbc.http_backend import JdbcHttpBackend
 from plugins.jdbc.sources import apply_mapping, parse_sources
+from tests.conftest import fake_settings
+from tests.fakes.flaky import FailFirst
 from tests.fakes.jdbc import AUTH_403, EXECUTE, GRANT_403, PREVIEW, FakeJdbcRoutes
 
 PASSWORD, DR_TOKEN = "s3cret-db-password", "dr-app-token-xyz"
@@ -99,7 +103,7 @@ async def test_errors_are_readable(routes, status, body, expected):
     with pytest.raises(JdbcError, match=None) as err:
         await routes.backend.query(CONN, "SELECT 1 AS a", None, 5)
     assert expected in str(err.value)
-    assert len(routes.calls(PREVIEW)) == 1  # no retry, not even a 429
+    assert len(routes.calls(PREVIEW)) == 1  # the backend itself never repeats a request
 
 
 async def test_execute_body_has_no_maxRows_and_returns_on_OK(routes):
@@ -128,6 +132,24 @@ async def test_writes_are_never_retried(routes, response):
     with pytest.raises(JdbcError):
         await routes.backend.execute(CONN, "DELETE FROM users WHERE id = 1", None)
     assert len(routes.calls(EXECUTE)) == 1
+
+
+async def test_the_plugin_retries_a_preview_503_and_a_write_only_on_a_connect_error():
+    """A refused connection never reached the server, so the write did not run."""
+    fake = FakeJdbcRoutes()
+    refused = FailFirst(fake.transport, when=lambda r: r.url.path.endswith(EXECUTE), error=httpx.ConnectError)
+    plugin = JdbcPlugin(transport=refused)
+    build_services(fake_settings([plugin], jdbc={"sources": {"sales": {"url": SOURCE.url}}}), [plugin])
+    assert plugin._toolkit is not None
+    backend = plugin._toolkit.backends["sales"]
+    fake.script(PREVIEW, httpx.Response(503))
+    assert (await backend.query(CONN, "SELECT 1 AS a", None, 5)).rows
+    assert await backend.execute(CONN, "DELETE FROM users WHERE id = 1", None) is None
+    fake.script(EXECUTE, httpx.Response(503))
+    with pytest.raises(JdbcError, match="503"):
+        await backend.execute(CONN, "DELETE FROM users WHERE id = 1", None)
+    assert (refused.failed, len(fake.calls(PREVIEW)), len(fake.calls(EXECUTE))) == (1, 2, 2)
+    await backend.aclose()
 
 
 async def test_transport_errors_are_readable_and_not_retried():

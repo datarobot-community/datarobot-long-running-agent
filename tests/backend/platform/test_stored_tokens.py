@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 from dataclasses import dataclass
 
-import jwt
 import pytest
 
 from backend.platform.credentials import CredentialSpec, ForwardedHeaders, StoredTokens
@@ -41,8 +42,13 @@ async def token_of(tokens: StoredTokens, ctx: Ctx, spec: CredentialSpec = EXTERN
     return None if credential is None else credential.token
 
 
+def _b64(claims: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+
+
 def idp(exp: float) -> str:
-    return jwt.encode({"sub": "ada", "exp": int(exp)}, "x" * 32, algorithm="HS256")
+    """A JWT with a fake signature: StoredTokens reads its ``exp`` and never checks the signature."""
+    return f"{_b64({'alg': 'HS256'})}.{_b64({'sub': 'ada', 'exp': int(exp)})}.sig"
 
 
 async def test_a_later_request_without_the_token_gets_it(store):
@@ -102,5 +108,4 @@ async def test_key_rotation(store, caplog):
 def test_short_or_missing_key(store, monkeypatch):
     with pytest.raises(ValueError, match="at least 32 bytes"):
         stored(store, "short")
-    monkeypatch.delenv("SESSION_SECRET_KEY", raising=False)
-    assert StoredTokens.from_env(store, ForwardedHeaders()) is None
+    assert StoredTokens.from_secret(store, ForwardedHeaders(), "") is None

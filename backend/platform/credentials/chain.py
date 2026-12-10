@@ -13,6 +13,7 @@ from typing import override
 from langgraph.errors import GraphInterrupt
 
 from core.credentials import (
+    DEFAULT_CACHE_SECONDS,
     Credential,
     CredentialError,
     CredentialNeeded,
@@ -20,15 +21,15 @@ from core.credentials import (
     CredentialSpec,
     CredentialUnavailable,
     ResolveContext,
-    cache_seconds,
 )
 
 logger = logging.getLogger(__name__)
 
 
 class CredentialChain:
-    def __init__(self, resolvers: Sequence[CredentialResolver] = ()) -> None:
+    def __init__(self, resolvers: Sequence[CredentialResolver] = (), max_age: float = DEFAULT_CACHE_SECONDS) -> None:
         self.resolvers = list(resolvers)
+        self.max_age = max_age  # credentials.cache_seconds, for each run's cache
 
     @property
     def names(self) -> list[str]:
@@ -63,8 +64,8 @@ class CredentialChain:
         raise ValueError(
             "No credential resolver can provide these credentials:\n" + "\n".join(lines) + "\n"
             f"Resolvers configured: {', '.join(self.names) or 'none'}. A token comes from <PROVIDER>_ACCESS_TOKEN "
-            "(env; not for per-user providers under STRICT_IDENTITY), CREDENTIAL_HEADER_PROVIDERS, "
-            "EXTERNAL_TOKEN_PROVIDER or OAUTH_PROVIDERS; other kinds from <NAME>_<FIELD> env variables "
+            "(env; not for per-user providers under STRICT_IDENTITY), credentials.header_providers, "
+            "EXTERNAL_TOKEN_PROVIDER or oauth.providers (workflow.yaml); other kinds from <NAME>_<FIELD> env variables "
             "(see docs/guides/credentials.md)."
         )
 
@@ -129,6 +130,7 @@ def build_chain(
     order: Sequence[str],
     builtins: Mapping[str, CredentialResolver | None],
     extra: Mapping[str, CredentialResolver] | None = None,
+    max_age: float = DEFAULT_CACHE_SECONDS,
 ) -> CredentialChain:
     """Resolvers in configured ``order``.
 
@@ -151,7 +153,7 @@ def build_chain(
     for name, resolver in known.items():
         if resolver is not None and getattr(resolver, "name", None) != name:
             raise ValueError(f"Credential resolver registered as {name!r} is named {resolver.name!r}")
-    return CredentialChain(resolvers)
+    return CredentialChain(resolvers, max_age)
 
 
 # The credentials the current tool call was handed, per spec (set by ``track_used``). Each tool
@@ -173,7 +175,7 @@ def track_used() -> Generator[dict[CredentialSpec, Credential]]:
 
 class RunCredentials:
     """One run's view of the chain: a credential resolved for a spec is reused for at most
-    ``max_age`` seconds (``core.credentials.cache_seconds``) and never near its ``expires_at``;
+    ``max_age`` seconds (default: the chain's) and never near its ``expires_at``;
     then the chain is asked again.
 
     Lives on ``RunContext`` (which LangGraph hands to graph code), so it never shows its
@@ -188,7 +190,7 @@ class RunCredentials:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.chain = chain or CredentialChain()
-        self.max_age = cache_seconds() if max_age is None else max_age
+        self.max_age = self.chain.max_age if max_age is None else max_age
         self._clock = clock
         # spec -> (credential, when it was resolved)
         self._cache: dict[CredentialSpec, tuple[Credential, float]] = {}

@@ -34,6 +34,7 @@ import { TooltipIconButton } from "@/components/assistant-ui/elements/tooltip-ic
 import { Button } from "@/components/ui/button";
 import { agent } from "@/lib/agent";
 import { api } from "@/lib/api";
+import { useMemoryRecall } from "@/lib/memory-recall";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAgUiInterrupts } from "@assistant-ui/react-ag-ui";
 import { useTranslation } from "@/lib/i18n";
@@ -741,7 +742,9 @@ const UserMessage: FC = () => {
   return (
     <MessagePrimitive.Root
       data-slot="aui_user-message-root"
-      className="fade-in slide-in-from-bottom-1 animate-in grid auto-rows-auto grid-cols-[minmax(72px,1fr)_auto] content-start gap-y-2 px-2 duration-150 [contain-intrinsic-size:auto_200px] [content-visibility:auto] [&:where(>*)]:col-start-2"
+      // -mt-4 pt-4: turnAnchor="top" scrolls this box's top edge to the viewport's top; the padding
+      // keeps the bubble off the header line without changing the gap between messages.
+      className="fade-in slide-in-from-bottom-1 animate-in -mt-4 pt-4 grid auto-rows-auto grid-cols-[minmax(72px,1fr)_auto] content-start gap-y-2 px-2 duration-150 [contain-intrinsic-size:auto_200px] [content-visibility:auto] [&:where(>*)]:col-start-2"
       data-role="user"
     >
       <UserMessageAttachments />
@@ -757,11 +760,32 @@ const UserMessage: FC = () => {
         </div>
       </div>
 
+      <RecalledMemories />
+
       <BranchPicker
         data-slot="aui_user-branch-picker"
         className="col-span-full col-start-1 -me-1 justify-end"
       />
     </MessagePrimitive.Root>
+  );
+};
+
+const RecalledMemories: FC = () => {
+  const { t } = useTranslation();
+  const id = useAuiState((s) => s.message.id);
+  const memories = useMemoryRecall((s) => s[id]);
+  if (!memories?.length) return null;
+  return (
+    <details className="aui-recalled-memories col-start-2 text-muted-foreground text-xs">
+      <summary className="cursor-pointer select-none">
+        {t("Memories recalled: {{count}}", { count: memories.length })}
+      </summary>
+      <ul className="mt-1 list-disc ps-4">
+        {memories.map((m) => (
+          <li key={m}>{m}</li>
+        ))}
+      </ul>
+    </details>
   );
 };
 

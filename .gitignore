@@ -15,3 +15,6 @@ htmlcov/
 .cache/
 .tensile/
 .opencode/
+# The image build's settings, written by `task deploy` (docs/concepts/resources.md#build-settings).
+.deploy.env
+.idea/

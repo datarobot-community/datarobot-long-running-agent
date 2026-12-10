@@ -104,3 +104,31 @@ async def test_api_token_required_and_never_echoed(client):
             headers={"Authorization": f"Bearer {API_TOKEN}"},
         )
     ).status_code == 404
+
+
+async def test_the_platform_component_retries_and_follows_redirects_with_the_api_token():
+    from backend.platform.credentials.platform_oauth import oauth_component
+    from backend.platform.resilience import RetryTransport
+
+    class Flaky(httpx.AsyncBaseTransport):
+        """A 503, then a redirect back to the same URL, then the mock."""
+
+        def __init__(self) -> None:
+            self.inner, self.seen = httpx.ASGITransport(app=mock.app), []
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.seen.append(request)
+            if len(self.seen) == 1:
+                return httpx.Response(503)
+            if len(self.seen) == 2:
+                return httpx.Response(307, headers={"location": str(request.url)})
+            return await self.inner.handle_async_request(request)
+
+    hook = Flaky()
+    oauth = oauth_component(
+        [mock.PROVIDER_ID], f"{BASE}/api/v2", API_TOKEN, retry_transport=RetryTransport, transport=hook
+    )
+    (provider,) = await oauth.get_providers()
+    await oauth.close()
+    assert provider.id == mock.PROVIDER_ID
+    assert [r.headers["authorization"] for r in hook.seen] == [f"Bearer {API_TOKEN}"] * 3

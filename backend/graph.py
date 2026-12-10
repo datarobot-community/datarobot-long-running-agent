@@ -68,7 +68,7 @@ def get_profile(name: str) -> Profile:
         return PROFILES[name]()
     try:
         spec = importlib.util.find_spec(name)
-    except (ImportError, ValueError):  # a parent package is missing, or the name is malformed
+    except ImportError, ValueError:  # a parent package is missing, or the name is malformed
         spec = None
     if spec is None or spec.submodule_search_locations is None:
         raise ValueError(

@@ -2,9 +2,9 @@
 
 The gateway has already checked the token's signature, issuer and expiry, and forwards it in
 ``X-DataRobot-External-Access-Token`` (``core.xaa.idp_token``). This checks only that its ``aud``
-names this agent (``XAA_TOKEN_AUDIENCE``), on every route: any run, whatever API started it,
+names this agent (``xaa.token_audience`` in workflow.yaml), on every route: any run, whatever API started it,
 can exchange the token. A request without one passes: it carries a DataRobot API token, and
-whether a caller is authenticated is the gateway's job. On with ``XAA_CLAIM_VALIDATION=true``.
+whether a caller is authenticated is the gateway's job. On with ``xaa.claim_validation: true``.
 """
 
 from __future__ import annotations

@@ -157,8 +157,7 @@ filter. Picking one shows its argument hint, and `/help` lists them all. There a
 - **Built-ins** run in the browser and are never sent: `/new` (alias `/clear`), `/rename <title>`,
   `/delete` (asks first), `/theme [light|dark]` and `/help`.
 - **Plugin commands** also run in the browser. A frontend plugin lists them in `slashCommands`
-  (see [Write a plugin](plugins.md#seams)). The OAuth plugin adds `/connections` when
-  `OAUTH_PROVIDERS` is set.
+  (see [Write a plugin](plugins.md#seams)). The OAuth plugin adds `/connections`.
 
 A skill controls its command with two keys in the frontmatter `metadata` map. Both are strings:
 
@@ -174,8 +173,8 @@ metadata:
 
 The agent can still read a skill with `user-invocable: "false"` on demand.
 
-`SLASH_BUILTINS` turns built-ins off: `all` (the default), `none`, or a comma list of the ones to
-keep, such as `new,help`. An alias goes with its command. It doesn't affect skill or plugin
+`slash_builtins` in [workflow.yaml](../reference/workflow-yaml.md) turns built-ins off:
+`all` (the default), `none`, or a list of the ones to keep, such as `[new, help]`. An alias goes with its command. It doesn't affect skill or plugin
 commands.
 
 When two commands have the same name, a built-in wins over a plugin command, and both win over
@@ -304,6 +303,10 @@ The server fails at startup, naming the profile, if `graph_factory` returns anyt
 compiled `StateGraph` (a functional-API `@entrypoint` isn't one), or a graph compiled without `parts.checkpointer` (no checkpointer, or another
 one). The Memory Service saver is what keeps threads, approvals and resume across runs and
 replicas.
+
+The runner runs the graph with the config it binds, over its default recursion limit of 9,999
+steps: bind a lower one to end a looping graph sooner, as in
+`.compile(checkpointer=parts.checkpointer).with_config({"recursion_limit": 150})`.
 
 A custom graph may ignore any other part. It keeps what the runner does for every graph:
 threads, history, tracing, `RunContext` and resuming its own interrupts. It gives up what lives

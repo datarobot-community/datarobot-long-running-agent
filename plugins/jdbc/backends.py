@@ -21,9 +21,12 @@ import asyncio
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .sources import MAX_ROWS_LIMIT, Connection, DataSource
+
+if TYPE_CHECKING:
+    from core.proxies import RetryTransportFactory
 
 Bind = Sequence[Any] | None
 
@@ -185,7 +188,12 @@ class DuckDbBackend:
 
 
 def build_backends(
-    sources: Mapping[str, DataSource], *, endpoint: str, token: str, transport: Any = None
+    sources: Mapping[str, DataSource],
+    *,
+    endpoint: str,
+    token: str,
+    transport: Any = None,
+    retry_transport: RetryTransportFactory | None = None,
 ) -> dict[str, JdbcBackend]:
     """One backend per source: its own DuckDB database, or the one shared HTTP client."""
     backends: dict[str, JdbcBackend] = {}
@@ -197,6 +205,6 @@ def build_backends(
             if http is None:
                 from .http_backend import JdbcHttpBackend
 
-                http = JdbcHttpBackend(endpoint, token, transport=transport)
+                http = JdbcHttpBackend(endpoint, token, transport=transport, retry_transport=retry_transport)
             backends[name] = http
     return backends

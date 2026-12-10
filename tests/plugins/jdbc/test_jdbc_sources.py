@@ -1,15 +1,13 @@
-"""JDBC_SOURCES parsing, startup validation and the credential mapping (plugins.jdbc.sources)."""
+"""jdbc.sources parsing, startup validation and the credential mapping (plugins.jdbc.sources)."""
 
 from __future__ import annotations
 
-import json
 import logging
 
 import pytest
-import yaml
 
 from backend.platform.credentials import Credential, CredentialSpec, EnvCredentials
-from plugins.jdbc.sources import apply_mapping, load_config, parse_sources
+from plugins.jdbc.sources import apply_mapping, parse_sources
 
 SECRET = "hunter2-literal-secret"
 
@@ -42,14 +40,17 @@ def parse(config=CONFIG, **kw):
     return parse_sources(config, **kw)
 
 
-def test_json_yaml_string_and_file_parse_to_the_same_sources(tmp_path):
-    expected = parse()
-    as_json, as_yaml = json.dumps(CONFIG), yaml.safe_dump(CONFIG)
-    (tmp_path / "s.json").write_text(as_json)
-    (tmp_path / "s.yaml").write_text(as_yaml)
-    for value in (as_json, as_yaml, str(tmp_path / "s.json"), str(tmp_path / "s.yaml"), CONFIG):
-        raw, _ = load_config(value)
-        assert parse(raw) == expected
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ({"a-b": {"url": "jdbc:postgresql://h/d"}}, "a name must be an identifier"),
+        ({"demo": "jdbc:postgresql://h/d"}, "jdbc.sources[demo]: expected a mapping"),
+    ],
+)
+def test_each_source_needs_an_identifier_name(raw, message):
+    with pytest.raises(ValueError) as err:
+        parse_sources(raw)
+    assert message in str(err.value)
 
 
 def test_parsed_fields_and_defaults():
@@ -169,19 +170,19 @@ def base(**over):
     ],
 )
 def test_validation_fails_fast_with_a_clear_error(settings, message):
-    with pytest.raises(ValueError, match="JDBC_SOURCES\\[src\\]") as err:
+    with pytest.raises(ValueError, match="jdbc\\.sources\\[src\\]") as err:
         parse({"src": settings})
     assert message in str(err.value)
 
 
 def test_unknown_oauth_provider_fails_when_providers_are_known_else_warns(caplog):
     settings = {"src": {"url": "jdbc:snowflake://a/", "credentials": {"kind": "oauth", "provider": "snowflake"}}}
-    with pytest.raises(ValueError, match="'snowflake' is not in OAUTH_PROVIDERS \\(github\\)"):
+    with pytest.raises(ValueError, match="'snowflake' is not in oauth.providers \\(github\\)"):
         parse(settings, oauth_providers={"github"})
     assert parse(settings, oauth_providers={"snowflake"})["src"].spec.provider == "snowflake"
     caplog.set_level(logging.WARNING)
     parse(settings)
-    assert "OAUTH_PROVIDERS is not set" in caplog.text
+    assert "oauth.providers is empty" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -200,20 +201,10 @@ def test_errors_never_carry_secret_values(settings):
     assert SECRET not in str(err.value)
 
 
-def test_bad_text_error_does_not_quote_it():
-    with pytest.raises(ValueError) as err:
-        load_config('{"src": {"password": "' + SECRET + '"')
-    assert SECRET not in str(err.value) and "not valid JSON or YAML" in str(err.value)
-
-
-def test_seed_resolves_relative_to_the_config_file(tmp_path, monkeypatch):
+def test_relative_paths_resolve_against_the_working_directory(tmp_path, monkeypatch):
     (tmp_path / "conf").mkdir()
     (tmp_path / "conf" / "seed.sql").write_text("create table t(a int);")
-    config = tmp_path / "conf" / "sources.yaml"
-    config.write_text("demo:\n  backend: duckdb\n  url: ':memory:'\n  seed: seed.sql\n")
     monkeypatch.chdir(tmp_path)
-    raw, base_dir = load_config(str(config))
-    assert parse(raw, base_dir=base_dir)["demo"].seed == (tmp_path / "conf" / "seed.sql").resolve()
-    # Inline config: relative to the working directory.
-    raw, base_dir = load_config('{"demo": {"backend": "duckdb", "url": ":memory:", "seed": "conf/seed.sql"}}')
-    assert parse(raw, base_dir=base_dir)["demo"].seed == (tmp_path / "conf" / "seed.sql").resolve()
+    demo = parse({"demo": {"backend": "duckdb", "url": "conf/demo.db", "seed": "conf/seed.sql"}})["demo"]
+    assert demo.seed == (tmp_path / "conf" / "seed.sql").resolve()
+    assert demo.url == str((tmp_path / "conf" / "demo.db").resolve())

@@ -8,8 +8,7 @@ answer is only ``{"acquired": bool}``, and no secret ever goes through the inter
 resume payload or the checkpoint. On resume, the credential is resolved again through the chain.
 
 At most one ``credential_required`` per tool call. LangGraph re-runs the interrupted tool call
-from the top on resume and matches ``interrupt()`` by its index within the call (all of a
-call's interrupts share one id). So:
+from the top on resume and matches ``interrupt()`` by its index within the call. So:
 
 - The payload carries the spec's identity (``credential``) and the answer echoes it. An answer
   counts only for the spec it names.

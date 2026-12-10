@@ -628,7 +628,7 @@ def _decoded(value: Any) -> list[str]:
         elif isinstance(v, str) and len(v) >= 8:
             try:
                 out.append(base64.b64decode(v, validate=True).decode("utf-8", "replace"))
-            except (binascii.Error, ValueError):
+            except binascii.Error, ValueError:
                 pass
 
     walk(value)

@@ -1,4 +1,4 @@
-"""The outbound A2A client: remote agent specs (``A2A_AGENTS``), card discovery, send/resume
+"""The outbound A2A client: remote agent specs (``a2a.agents`` in workflow.yaml), card discovery, send/resume
 over JSON-RPC, and per-call auth headers through the credential seam.
 
 Mechanics: a2a-sdk, httpx and the credential seam (``backend.platform.credentials``) only; nothing
@@ -28,13 +28,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
 import logging
-import re
 import time
 import uuid
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import httpx
@@ -45,15 +45,16 @@ from a2a.client.card_resolver import parse_agent_card
 from a2a.types import AgentCard, CancelTaskRequest, GetTaskRequest, Message, Part, Role, SendMessageRequest, Task
 from a2a.utils.errors import TaskNotCancelableError
 from core.credentials import CredentialSpec, CredentialUnavailable
+from core.proxies import RetryTransportFactory, transports
 from core.xaa import AgentKey, RunTokens, exchange
 
-from .registry import REGISTRY_IDS, Key, Registry, RegistryError
+from .config import Agent
+from .registry import Key, Registry, RegistryError
 from .translate import STATE_NAMES, data_part, interrupts_of, resume_data, text_of, text_part
 from .xaa import card_params
 
 logger = logging.getLogger(__name__)
 
-NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 CARD_SUFFIX = "/.well-known/agent-card.json"
 DR_TOKEN = CredentialSpec("token", "datarobot")
 XAA_SUBJECT = CredentialSpec("token", "external")  # the default EXTERNAL_TOKEN_PROVIDER
@@ -97,57 +98,16 @@ def parse_card(data: Any) -> AgentCard:
     return parse_agent_card(_one_oauth_flow(data))
 
 
-def _auth(value: Any, name: str) -> str | CredentialSpec:
-    if value in (None, "none"):
-        return "none"
-    if value in ("datarobot", "xaa"):
-        return str(value)
-    if isinstance(value, dict) and value.get("kind", "token") == "token" and isinstance(value.get("provider"), str):
-        return CredentialSpec("token", value["provider"], scopes=tuple(value.get("scopes") or ()))
-    raise ValueError(
-        f"A2A_AGENTS[{name}]: auth must be 'none', 'datarobot', 'xaa' or {{'kind': 'token', 'provider': ...}}"
-    )
-
-
-def parse_agents(raw: str) -> list[RemoteAgentSpec]:
-    """``A2A_AGENTS``: a JSON list of ``{"name", "url" | "card_url" | "registry", "description"?,
-    "auth"?}``. ``url`` is the agent's A2A base URL (its card is at
-    ``<url>/.well-known/agent-card.json``); ``registry`` is ``{"workload_id" | "external_id" |
-    "deployment_id": id}``. A malformed entry fails at startup."""
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"A2A_AGENTS is not valid JSON: {exc}") from None
-    if not isinstance(data, list):
-        raise ValueError("A2A_AGENTS must be a JSON list of agents")
-    specs: dict[str, RemoteAgentSpec] = {}
-    for entry in data:
-        name = entry.get("name") if isinstance(entry, dict) else None
-        if not isinstance(name, str) or not NAME.match(name):
-            raise ValueError(f"A2A_AGENTS: each agent needs a name of letters, digits, '-' or '_', got {entry!r}")
-        if name in specs:
-            raise ValueError(f"A2A_AGENTS: agent {name!r} is listed twice")
-        url = entry.get("card_url") or ((entry.get("url") or "").rstrip("/") + CARD_SUFFIX if entry.get("url") else "")
-        registry = _registry(entry.get("registry"), name)
-        if registry and url:
-            raise ValueError(f"A2A_AGENTS[{name}]: give url, card_url or registry, not more than one")
-        if not registry and not url.startswith(("http://", "https://")):
-            raise ValueError(f"A2A_AGENTS[{name}]: url or card_url must be an http(s) URL")
-        description = entry.get("description")
-        if description is not None and not isinstance(description, str):
-            raise ValueError(f"A2A_AGENTS[{name}]: description must be a string")
-        specs[name] = RemoteAgentSpec(name, url, description, _auth(entry.get("auth"), name), registry)
-    return list(specs.values())
-
-
-def _registry(value: Any, name: str) -> Key | None:
-    if value is None:
-        return None
-    ids = {k: v for k, v in value.items() if v} if isinstance(value, dict) else {}
-    if len(ids) != 1 or not set(ids) <= REGISTRY_IDS.keys() or not all(isinstance(v, str) for v in ids.values()):
-        raise ValueError(f"A2A_AGENTS[{name}]: registry needs exactly one of {', '.join(REGISTRY_IDS)}")
-    ((kind, id_),) = ids.items()
-    return str(kind), str(id_)
+def agent_specs(agents: Iterable[Agent]) -> list[RemoteAgentSpec]:
+    """The section's ``agents`` (validated by ``config.Agent``) as client specs."""
+    specs = []
+    for a in agents:
+        auth = (
+            a.auth if isinstance(a.auth, str) else CredentialSpec("token", a.auth.provider, scopes=tuple(a.auth.scopes))
+        )
+        card_url = a.card_url or (a.url.rstrip("/") + CARD_SUFFIX if a.url else "")
+        specs.append(RemoteAgentSpec(a.name, card_url, a.description, auth, a.registry.key if a.registry else None))
+    return specs
 
 
 def credential_specs(specs: list[RemoteAgentSpec], *, app_token: bool) -> dict[str, CredentialSpec]:
@@ -160,8 +120,14 @@ def credential_specs(specs: list[RemoteAgentSpec], *, app_token: bool) -> dict[s
     }
 
 
-def fetch_card(spec: RemoteAgentSpec, *, timeout: float, transport: httpx.BaseTransport | None = None) -> AgentCard:
-    with httpx.Client(transport=transport, timeout=timeout) as client:
+def fetch_card(
+    spec: RemoteAgentSpec,
+    *,
+    timeout: float,
+    transport: httpx.BaseTransport | None = None,
+    retry_transport: RetryTransportFactory | None = None,
+) -> AgentCard:
+    with httpx.Client(**transports(retry_transport, test_transport=transport, sync=True), timeout=timeout) as client:
         response = client.get(spec.card_url)
         response.raise_for_status()
         return parse_card(response.json())
@@ -173,19 +139,24 @@ def fetch_cards(
     timeout: float,
     transport: httpx.BaseTransport | None = None,
     registry: Registry | None = None,
+    retry_transport: RetryTransportFactory | None = None,
 ) -> dict[str, AgentCard | None]:
     """Every agent's card, fetched concurrently within ``timeout`` in all; None where it failed
     (logged at WARNING, never raised: the app starts without it). Registry cards come from one
-    batched ``Registry.fetch_sync``."""
+    batched ``Registry.fetch_sync``. ``retry_transport`` retries transient errors
+    until ``timeout`` has passed, so the fetch threads, which outlive the wait, end soon after it."""
     cards: dict[str, AgentCard | None] = {s.name: None for s in specs}
     if not specs:
         return cards
+    bounded = partial(retry_transport, budget=timeout, retry_after_max=timeout) if retry_transport else None
     pool = ThreadPoolExecutor(max_workers=min(8, len(specs)), thread_name_prefix="a2a-card")
     futures: dict[str, Future[Any]] = {
-        s.name: pool.submit(fetch_card, s, timeout=timeout, transport=transport) for s in specs if not s.registry
+        s.name: pool.submit(fetch_card, s, timeout=timeout, transport=transport, retry_transport=bounded)
+        for s in specs
+        if not s.registry
     }
     if keys := [s.registry for s in specs if s.registry]:
-        batch = pool.submit(_registry_cards, registry, keys, transport)
+        batch = pool.submit(_registry_cards, registry, keys, transport, bounded)
         futures |= {s.name: batch for s in specs if s.registry}
     done, _ = wait(set(futures.values()), timeout=timeout)
     pool.shutdown(wait=False, cancel_futures=True)
@@ -212,11 +183,14 @@ def fetch_cards(
 
 
 def _registry_cards(
-    registry: Registry | None, keys: list[Key], transport: httpx.BaseTransport | None
+    registry: Registry | None,
+    keys: list[Key],
+    transport: httpx.BaseTransport | None,
+    retry_transport: RetryTransportFactory | None,
 ) -> dict[Key, dict[str, Any] | Exception]:
     if registry is None:
         raise RegistryError("registry lookup needs DATAROBOT_ENDPOINT and DATAROBOT_API_TOKEN")
-    return registry.fetch_sync(keys, transport=transport)
+    return registry.fetch_sync(keys, transport=transport, retry_transport=retry_transport)
 
 
 async def auth_headers(ctx: Any, auth: str | CredentialSpec, app_token: str | None) -> dict[str, str]:
@@ -315,30 +289,36 @@ class RemoteResult:
 
 
 class Pool:
-    """The HTTP clients every remote agent shares (closed by the plugin's lifespan). ``client`` for
-    A2A calls, never retried (a repeated SendMessage could start a second task); ``retrying`` for
-    requests safe to repeat (card and registry fetches, the token exchange), retried on transient
-    errors with ``retry`` (``context.retry_transport``)."""
+    """The HTTP clients every remote agent shares (closed by the plugin's lifespan), both over
+    ``retry_transport``: ``client`` retries SendMessage and CancelTask on connect errors only (a repeated
+    SendMessage could start a second task), ``retrying`` the rest (cards, registry, token exchange,
+    GetTask polls) on transient errors."""
 
-    def __init__(self, *, timeout: float, transport: httpx.AsyncBaseTransport | None = None, retry: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+        retry_transport: RetryTransportFactory | None = None,
+    ) -> None:
         self.timeout = timeout
         self.transport = transport
-        self.retry = retry
+        self.retry_transport = retry_transport
         self._client: httpx.AsyncClient | None = None
         self._retrying: httpx.AsyncClient | None = None
 
     @property
     def client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(transport=self.transport, timeout=self.timeout)
+            routes = transports(self.retry_transport, connect_only=True, test_transport=self.transport)
+            self._client = httpx.AsyncClient(**routes, timeout=self.timeout)
         return self._client
 
     @property
     def retrying(self) -> httpx.AsyncClient:
         if self._retrying is None:
-            inner = self.transport or httpx.AsyncHTTPTransport()
-            transport = self.retry(inner) if self.retry else inner
-            self._retrying = httpx.AsyncClient(transport=transport, timeout=self.timeout)
+            routes = transports(self.retry_transport, test_transport=self.transport)
+            self._retrying = httpx.AsyncClient(**routes, timeout=self.timeout)
         return self._retrying
 
     async def aclose(self) -> None:
@@ -371,6 +351,7 @@ class RemoteAgent:
         self.pool = pool
         self.poll_interval = poll_interval
         self._client: Any = None
+        self._polling: Any = None  # the SDK client for GetTask polls, on pool.retrying, from the same card
         self._raw: Any = None  # the registry's card JSON that self.card was parsed from
         self._trusted = False
 
@@ -407,6 +388,8 @@ class RemoteAgent:
             self._trusted = pin_card(card, origin, self.name)
             factory = ClientFactory(ClientConfig(httpx_client=self.pool.client, streaming=False))
             self._client = factory.create(card)
+            polling = ClientFactory(ClientConfig(httpx_client=self.pool.retrying, streaming=False))
+            self._polling = polling.create(card)
         return self._client
 
     async def xaa_headers(self, ctx: Any) -> dict[str, str]:
@@ -434,6 +417,8 @@ class RemoteAgent:
     ) -> RemoteResult:
         headers = dict(headers or {})
         client = await self._a2a(headers)
+        # Read now: a concurrent call may swap self._polling for a new card's; this task stays on its remote.
+        polling = self._polling
         if not self._trusted and any(k.lower() == "authorization" for k in headers):
             headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
         message = Message(
@@ -458,7 +443,7 @@ class RemoteAgent:
                     raise TimeoutError(f"The remote task is still {result.state} after {self.pool.timeout:g}s")
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 5.0)
-                result = RemoteResult.of_task(await client.get_task(GetTaskRequest(id=result.task_id), context=call))
+                result = RemoteResult.of_task(await polling.get_task(GetTaskRequest(id=result.task_id), context=call))
         except asyncio.CancelledError:
             if result.task_id:
                 await self._cancel_remote(result.task_id, headers)

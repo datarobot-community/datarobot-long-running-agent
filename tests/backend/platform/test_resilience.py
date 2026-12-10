@@ -69,6 +69,7 @@ def client(script: Script, sleeps: Sleeps | None = None, **kwargs) -> httpx.Asyn
         httpx.ReadTimeout,
         httpx.ReadError,
         httpx.RemoteProtocolError,
+        httpx.ProxyError,
     ],
 )
 async def test_retries_transient_failures(step):
@@ -87,6 +88,17 @@ async def test_no_retry_on_other_statuses(code):
         response = await http.get("/a")
     assert response.status_code == code
     assert script.calls == 1
+
+
+@pytest.mark.parametrize(("step", "calls"), [(httpx.ProxyError, 2), (503, 1), (httpx.ReadTimeout, 1)])
+async def test_connect_only_retries_only_what_never_reached_the_server(step, calls):
+    script = Script(step)
+    async with client(script, connect_only=True) as http:
+        try:
+            await http.post("/a", json={"k": 1})
+        except httpx.ReadTimeout:
+            pass
+    assert script.calls == calls
 
 
 async def test_pool_timeout_is_not_retried():
@@ -138,6 +150,17 @@ async def test_429_retry_after_honoured_and_capped():
     assert retry_after_seconds("junk") is None
 
 
+def test_a_retry_after_date_past_the_calendar_is_ignored(monkeypatch):
+    """``-0000`` parses as a naive local time, whose ``timestamp()`` east of UTC passes year 9999 and raises."""
+    monkeypatch.setenv("TZ", "Europe/Istanbul")
+    time.tzset()
+    try:
+        assert retry_after_seconds("Fri, 31 Dec 9999 23:59:59 -0000") is None
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
 async def test_budget_stops_new_retries():
     now = [0.0]
     sleeps = Sleeps()
@@ -166,6 +189,39 @@ async def test_hooks_see_each_attempt_and_retry():
         await http.get("/a")
     assert attempts == ["/a"] * 3
     assert retries == [("502", 1), ("connect", 2)]
+
+
+def test_sync_client_replays_a_streamed_body_and_closes_what_it_retried():
+    """A real transport reads the body from its stream (MockTransport reads it beforehand)."""
+
+    class Stream(httpx.SyncByteStream):
+        closed = False
+
+        def __iter__(self):
+            yield b"{}"
+
+        def close(self) -> None:
+            self.closed = True
+
+    class Inner(httpx.BaseTransport):
+        closed = False
+
+        def __init__(self) -> None:
+            self.bodies: list[bytes] = []
+            self.streams: list[Stream] = []
+
+        def handle_request(self, request):
+            self.bodies.append(b"".join(request.stream))
+            self.streams.append(Stream())
+            return httpx.Response(503 if len(self.bodies) == 1 else 200, stream=self.streams[-1])
+
+        def close(self) -> None:
+            self.closed = True
+
+    inner = Inner()
+    with httpx.Client(transport=RetryTransport(inner, backoff_base=0)) as http:
+        assert http.post("http://x/a", content=iter([b"a", b"b"])).status_code == 200
+    assert inner.bodies == [b"ab", b"ab"] and inner.streams[0].closed and inner.closed
 
 
 # ── first_chunk_watchdog ────────────────────────────────────────────────

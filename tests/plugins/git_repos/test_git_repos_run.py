@@ -21,12 +21,14 @@ from backend.loader import BUILTIN_TOOL_NAMES, Profile
 from backend.platform.credentials import Credential, CredentialNeeded, CredentialSpec
 from backend.platform.identity import Caller
 from backend.platform.threads import thread_key
+from backend.server.factory import build_services
 from plugins.git_repos import GitReposPlugin
 from plugins.git_repos.cache import RepoRef
+from tests.backend.test_plugin_host import PLUGIN_ENV
+from tests.conftest import fake_settings
 from tests.fakes.gateway import FakeGateway, ok, tool_call
 from tests.fakes.git_http_server import TOKEN, commit, git_server, head  # noqa: F401 - fixture
-from tests.fakes.runner_rig import Rig, install, run
-from tests.plugins.test_plugin_store import PLUGIN_ENV
+from tests.fakes.runner_rig import FAST, Rig, install, run
 
 B64 = base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
 ADA, BOB = Caller("ada", "user:ada"), Caller("bob", "user:bob")
@@ -38,7 +40,7 @@ def leaks(text: str) -> bool:
 
 @pytest.fixture
 async def rig(fake, monkeypatch, tmp_path, git_server):  # noqa: F811
-    for name in (*PLUGIN_ENV, "GITHUB_ACCESS_TOKEN", "REPOS_DIR", "REPOS_BASE_URL", "REPOS_PROVIDER"):
+    for name in (*PLUGIN_ENV, "GITHUB_ACCESS_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITHUB_ACCESS_TOKEN", TOKEN)
     gateway = FakeGateway()
@@ -46,7 +48,8 @@ async def rig(fake, monkeypatch, tmp_path, git_server):  # noqa: F811
     rig = Rig(gateway, fake, {"agent_profile": "bare"})
     rig.server = git_server
     rig.w = f"/repos/acme/widgets@{head(git_server.root, 'acme/widgets')[:12]}"  # main's tree
-    rig.plugin = GitReposPlugin(allowed="acme/*", repos_dir=tmp_path / "repos", base_url=git_server.url, timeout=20)
+    rig.plugin = GitReposPlugin()
+    rig.section = {"allowed": ["acme/*"], "dir": str(tmp_path / "repos"), "base_url": git_server.url, "timeout": 20}
     yield rig
     await rig.aclose()
 
@@ -59,7 +62,10 @@ def results(result) -> dict[str, str]:
 
 async def go(rig, *steps, caller=ADA, thread="t1", plugins=None, resume=None, text="look at acme/widgets"):
     rig.gateway.script(*steps)
-    services = rig.services(plugins or (rig.plugin,))
+    plugins = plugins or (rig.plugin,)
+    settings = fake_settings(plugins, **FAST, **rig.overrides, git_repos=rig.section)
+    services = build_services(settings, plugins)
+    rig.built.append(services)
     result = await run(services, thread, None if resume else text, resume=resume, caller=caller)
     assert result.finished, (result.types(), result.error)
     config = {"configurable": {"thread_id": thread_key(caller.scope, thread)}}
@@ -92,6 +98,7 @@ async def test_scripted_explore_main_agent_and_declarative_subagent(rig):
     )
     r = results(result)
     assert r["c_clone"].startswith("Cloned acme/widgets at ") and f"{rig.w}/" in r["c_clone"]
+    assert "without files over 1 MB" in r["c_clone"]
     assert f"{rig.w}/README.md" in r["c_ls"] and ".git" not in r["c_ls"]
     assert "needle" in r["c_read"] and f"{rig.w}/README.md" in r["c_grep"]
     assert f"{rig.w}/src/app.py" in r["c_glob"]
@@ -212,11 +219,19 @@ async def test_outside_allowlist_and_bad_names_refused_without_network(rig):
     assert probe.calls == 0 and result.interrupts() == [] and rig.server.requests == []
 
 
-async def test_missing_token_tool_error(rig, monkeypatch):
+async def test_no_token_clones_a_public_repo_anonymously(rig, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACCESS_TOKEN")
+    rig.server.public.add("acme/widgets")
+    r = results(await go(rig, tool_call("clone_repo", {"repo": "acme/widgets"}, "c1"), ok("cloned")))
+    assert r["c1"].startswith("Cloned acme/widgets at ")
+    assert rig.server.requests and not any(q.authorization for q in rig.server.requests)
+
+
+async def test_no_token_and_a_private_repo_reports_the_missing_credential(rig, monkeypatch):
     monkeypatch.delenv("GITHUB_ACCESS_TOKEN")
     r = results(await go(rig, tool_call("clone_repo", {"repo": "acme/widgets"}, "c1"), ok("no token")))
     assert "No github credential" in r["c1"] and "can't be requested here" in r["c1"]
-    assert rig.server.requests == []
+    assert rig.server.upload_packs(authed=True) == []  # one anonymous try, refused
 
 
 async def test_wrong_token_retried_once_then_rejected(rig, monkeypatch, caplog, spans):
@@ -284,7 +299,8 @@ async def test_credential_required_then_resume_clones_once(rig):
         and payload["provider"] == "probe"
         and payload["tool"] == "clone_repo"
     )
-    assert rig.server.requests == [] and not list(rig.plugin.repos_dir.glob("*/acme"))  # nothing before the pause
+    # One anonymous try, refused; nothing cloned before the pause.
+    assert rig.server.upload_packs(authed=True) == [] and not list(rig.plugin.repos_dir.glob("*/acme"))
     probe.tokens.append(TOKEN)
     resume = [
         {
@@ -298,8 +314,8 @@ async def test_credential_required_then_resume_clones_once(rig):
     (text,) = results(second).values()
     assert text.startswith("Cloned acme/widgets at ")
     # Exactly one fetch after the resume (one ref advertisement; protocol v2 then POSTs ls-refs and fetch).
-    adverts = [r for r in rig.server.requests if r.method == "GET" and "git-upload-pack" in r.query]
-    assert len(adverts) == 1 and adverts[0].authed
+    adverts = [r for r in rig.server.requests if r.method == "GET" and "git-upload-pack" in r.query and r.authed]
+    assert len(adverts) == 1
 
 
 async def test_rejected_twice_with_dropped_grant_asks_user(rig):
@@ -308,7 +324,7 @@ async def test_rejected_twice_with_dropped_grant_asks_user(rig):
     (pause,) = first.interrupts()
     assert pause.metadata["langgraph"]["raw"]["reason"] == "credential_required"
     assert probe.invalidated == [False, True]
-    assert len(rig.server.upload_packs(authed=False)) == 2
+    assert len(rig.server.upload_packs(authed=False)) == 3  # both stale tokens, then one anonymous try
 
 
 async def test_no_token_in_logs_results_spans_or_errors(rig, caplog, spans, monkeypatch):
@@ -409,3 +425,10 @@ async def test_profile_subagent_naming_a_tool_no_plugin_offers_fails(explorer_pr
     naming the subagent and the tool."""
     with pytest.raises(ValueError, match=r"'explorer'.*'clone_repo'"):
         explorer_profile.services(())
+
+
+async def test_clone_reports_git_progress_on_its_tool_call(rig):
+    result = await go(rig, tool_call("clone_repo", {"repo": "acme/widgets"}, "c1"), ok("cloned"))
+    progress = [e.value for e in result.events if e.type.value == "CUSTOM" and e.name == "tool_progress"]
+    assert progress and all(p["toolCallId"] == "c1" for p in progress), result.types()
+    assert not any(leaks(p["text"]) for p in progress)

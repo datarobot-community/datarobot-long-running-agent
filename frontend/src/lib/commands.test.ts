@@ -94,7 +94,7 @@ describe("pluginCommands", () => {
     assert.equal(ran, 1);
   });
 
-  test("SLASH_BUILTINS=none keeps plugin commands and skills", () => {
+  test("slash_builtins none keeps plugin commands and skills", () => {
     const merged = mergeCommands({ skills, builtins: "none" }, pluginCommands([{ slashCommands: [{ name: "connections", description: "x", run: () => {} }] }]));
     assert.deepEqual(namesOf(merged), ["connections", "meeting-times", "summarize"]);
   });

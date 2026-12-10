@@ -12,18 +12,19 @@ turn on, in that order, such as `PLUGINS=oauth,mcp,guardrails`. Unset or empty t
 All of them, in a working order: `oauth,mcp,jdbc,git_repos,a2a,run_limits,mem0,guardrails`.
 
 `dr start` asks which plugins to turn on (a multi-select, `run_limits` and `guardrails` checked
-by default). A listed plugin is on. Its other settings only configure it; the ones in **Needs**
-have no default, so a plugin listed without them fails at startup. A plugin that `PLUGINS` doesn't
+by default). A listed plugin is on. Its other settings only configure it: its `workflow.yaml` section, where
+env overrides any key ([Configuration](../reference/configuration.md)). The ones in
+**Needs** have no default, so a plugin listed without them fails at startup. A plugin that `PLUGINS` doesn't
 name is never imported, and its extra need not be installed.
 `POST /chat/completions` is not a plugin: it is built in (see [Chat completions](../reference/chat-completions.md)).
 
 | Plugin | What it adds | Needs |
 |---|---|---|
-| [OAuth](../../plugins/oauth/README.md) | Per-user OAuth connections through DataRobot OAuth | `OAUTH_PROVIDERS` |
-| [Global MCP](../../plugins/mcp/README.md) | Tools from DataRobot Global MCP or any MCP server | `MCP_SERVERS` |
-| [JDBC](../../plugins/jdbc/README.md) | SQL tools over configured data sources | `JDBC_SOURCES` |
-| [Git repos](../../plugins/git_repos/README.md) | A `clone_repo` tool and a read-only `/repos/` route | `REPOS_ALLOWED` |
-| [A2A](../../plugins/a2a/README.md) | Serves the agent over A2A, and uses remote A2A agents (`A2A_AGENTS`) as subagents | |
+| [OAuth](../../plugins/oauth/README.md) | Per-user OAuth connections through DataRobot OAuth | `oauth.providers` |
+| [Global MCP](../../plugins/mcp/README.md) | Tools from DataRobot Global MCP or any MCP server | `mcp.servers` |
+| [JDBC](../../plugins/jdbc/README.md) | SQL tools over configured data sources | `jdbc.sources` |
+| [Git repos](../../plugins/git_repos/README.md) | A `clone_repo` tool and a read-only `/repos/` route | `git_repos.allowed` |
+| [A2A](../../plugins/a2a/README.md) | Serves the agent over A2A, and uses remote A2A agents (`a2a.agents`) as subagents | |
 | [Run limits](../../plugins/run_limits/README.md) | Per-run ceilings on tokens, calls, time, fan-out and pauses | |
 | [Mem0](../../plugins/mem0/README.md) | Long-term, per-user memory | The `ENABLE_AGENTIC_MEMORY_API` entitlement |
 | [Guardrails](../../plugins/guardrails/README.md) | Prompt, response and tool-output moderation | |
@@ -38,9 +39,10 @@ A2A in `frontend/src/plugins.ts` stay compiled in, and do nothing without their 
 - A name that isn't a `plugins/<name>/` package (the error lists the ones there are), or isn't
   a plain lower-case name.
 - A name listed twice.
-- A plugin whose extra isn't installed, such as `mem0` without `mem0ai`. Install it
-  (`uv sync --all-extras`) or remove it from `PLUGINS`.
-- A plugin without a setting it needs, such as `mcp` without `MCP_SERVERS`.
+- A plugin whose extra isn't installed, such as `mem0` without `mem0ai`. Run `task install`
+  (a deployed workload: `task deploy`) or remove it from `PLUGINS`.
+- A plugin whose `workflow.yaml` section is missing a key it needs, such as `mcp` without
+  `mcp.servers`, or has a bad one.
 - A package without a `plugin()` factory, or whose plugin's `name` isn't the package name.
 - Guardrails (or any plugin with `load_last = True`) listed before another plugin.
 
@@ -73,10 +75,13 @@ and a failed one's line ends at its reason.
 
 ### Plugin dependencies
 
-A plugin's dependencies, if any, are an extra with its name in the root `pyproject.toml`: run
-`uv add --optional <name> <package>`. `uv sync --all-extras` installs every extra. The image installs every extra, so it can turn any plugin on with env vars
-alone, without a rebuild. The app checks at startup that the extra of every plugin in `PLUGINS` is
-installed. To drop a plugin from
+Every plugin has an extra with its name in the root `pyproject.toml`, empty (`<name> = []`) when it
+needs nothing beyond the base: run `uv add --optional <name> <package>` to add a dependency. `task install` and the image install only the extras of the
+plugins in `PLUGINS`, so an agent ships only the libraries it uses. The image reads `PLUGINS` from
+`.deploy.env`, which `task deploy` writes. Changing `PLUGINS` needs a new install: run `task install`
+again locally; `task deploy` rebuilds the image, as it does for a change to `workflow.yaml`; an env
+override needs no rebuild. The app checks at startup that the extra of every plugin in
+`PLUGINS` is installed. `task test` installs every extra. To drop a plugin from
 the template, delete `plugins/<name>/` and `tests/plugins/<name>/`, its name in any `PLUGINS` you
 set, and its extra from `pyproject.toml`, then run `uv lock`.
 
@@ -109,8 +114,28 @@ def plugin() -> OAuthPlugin:  # what PLUGINS=oauth loads
 ```
 
 `PLUGINS=oauth` imports `plugins.oauth` and calls its `plugin()` once at startup. The plugin's
-`name` must be the package name. A setting the plugin can't run without is checked in
-`plugin()`: raise `ValueError` naming it, and startup fails with that message.
+`name` must be the package name.
+
+A plugin with settings declares a section: a `Section` model in `config_model`, by convention in
+`plugins/<name>/config.py`. The backend adds it to the settings under the plugin's name, reads it
+from `workflow.yaml` and env (`<NAME>_<KEY>`, or the name a field gives with `core.config.env`),
+validates it at startup (a required key makes the section required), and hands it to every hook.
+A plugin reads its own section and the core keys, never another plugin's section:
+
+```python
+from core.config import Section
+
+class Config(Section):
+    allowed: list[str]
+
+class GitReposPlugin:
+    name = "git_repos"
+    config_model = Config
+
+    @hookimpl
+    def agent_tools(self, context):
+        allowed = context.settings.git_repos.allowed
+```
 
 A plugin with a browser part also has a frontend entry:
 
@@ -173,9 +198,11 @@ Every hook gets the same `PluginContext`.
   as A2A). Hooks run before the runner exists, so read it at request or
   run time. Reading it in a hook body raises.
 - `context.caller()` is the caller of the in-flight request.
-- `context.agent_name`, `context.telemetry` (the app's metrics), `context.retry_transport` (an
-  httpx transport that retries with backoff) and `context.read_only_backend` (a filesystem
+- `context.agent_name`, `context.telemetry` (the app's metrics), `context.retry_transport` (wraps an
+  httpx transport in one that retries with backoff) and `context.read_only_backend` (a filesystem
   backend that refuses writes) share the app's code with plugins, which never import `backend/`.
+  A plugin's client gets the retry through `core.proxies.transports`, which keeps `HTTP(S)_PROXY` and
+  `NO_PROXY`; a call that must not run twice (a write, one that starts work) passes `connect_only=True`.
 
 ## Seams
 
@@ -186,6 +213,7 @@ Tools, middleware and frontend code connect to the app at these points:
 | `RunContext` as LangGraph `context_schema` | Tools: `runtime: ToolRuntime[RunContext]`; middleware: `runtime.context` | The caller (user, scope), public thread id and credentials, without request globals |
 | `RunContext.credential(spec)` / `token(name)` | `backend/server/context.py`, `backend/platform/credentials/` | Per-user credentials, fetched when a tool needs them (see [Credentials](credentials.md)) |
 | `RunContext.idempotency_key(tool_call_id)` | `backend/server/context.py` | A key per tool call, the same on a replay, for the downstream system to dedupe on (see [Idempotency key](customizing.md#idempotency-key)) |
+| `report_progress(runtime.tool_call_id, text)` | `core/progress.py` | A long-running tool's progress, shown under its call in the UI (see [Tool progress](#tool-progress)) |
 | `AgentRunner.run(caller, RunAgentInput)` | `backend/server/runs.py` | The run function every transport calls, so thread scoping and the history mirror apply to all of them |
 | `InterruptHandler` | `backend/server/interrupts.py` | Interrupts that don't map one-to-one onto AG-UI |
 | Interrupt renderers by `reason` | `frontend/src/plugins.ts` → `InterruptPanel` | The browser UI for a plugin's interrupt kind |
@@ -202,6 +230,21 @@ entry (`interruptRenderers`). A reason with no renderer gets a generic Continue/
 
 Write an `InterruptHandler` (`agent_interrupt_handlers`) only for interrupts that don't map
 one-to-one, such as tool approval, where one LangGraph interrupt holds several tool calls.
+
+## Tool progress
+
+A tool that takes more than a few seconds says how far along it is:
+
+```python
+from core.progress import report_progress
+
+await report_progress(runtime.tool_call_id, "Receiving objects: 45% (1203/2671)")
+```
+
+Each call sends an AG-UI `CUSTOM` event, `tool_progress`, with `{"toolCallId", "text"}`. The UI
+shows the latest text under that call, next to how long it has run. Send it every half second at
+most. It goes to the live stream only, and it never fails the tool. `clone_repo` sends git's own
+progress lines.
 
 ## Read-only filesystem routes
 
@@ -224,7 +267,7 @@ The [Git repos plugin](../../plugins/git_repos/README.md) is an example.
 
 ## Rules the checks enforce
 
-`tests/plugins/test_plugin_store.py` checks where plugin imports go, and `frontend/.oxlintrc.json`
+`tests/backend/test_plugin_host.py` checks where plugin imports go, and `frontend/.oxlintrc.json`
 the frontend's. A failure means a module or an import is in the wrong place.
 
 - No module under `backend/`, `agent/` or `examples/` imports a plugin. The backend loads the ones

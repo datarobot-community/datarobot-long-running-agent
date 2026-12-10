@@ -34,7 +34,10 @@ WRITE = tool_call(
 def jdbc(oauth_app, monkeypatch):
     def make(sources=None):
         routes = FakeJdbcRoutes(rows=2)
-        rig = oauth_app(extra_plugins=(JdbcPlugin(sources=sources or {"gh": GH}, transport=routes.transport),))
+        rig = oauth_app(
+            extra_plugins=(JdbcPlugin(transport=routes.transport),),
+            sections={"jdbc": {"sources": sources or {"gh": GH}}},
+        )
         routes.accept = lambda p: p.get("token") in rig.component.issued or p.get("password") == "pw-ok"
         rig.routes = routes
         return rig
@@ -172,7 +175,8 @@ async def test_issued_tokens_reach_only_the_jdbc_route(oauth_app, fake, caplog, 
     caplog.set_level(logging.DEBUG)
     routes = FakeJdbcRoutes(rows=2)
     rig = oauth_app(
-        extra_plugins=(JdbcPlugin(sources={"gh": {**GH, "write": True}}, transport=routes.transport),),
+        extra_plugins=(JdbcPlugin(transport=routes.transport),),
+        sections={"jdbc": {"sources": {"gh": {**GH, "write": True}}}},
         otel_capture_message_content=capture,
     )
     routes.accept = lambda p: p.get("token") in rig.component.issued

@@ -6,8 +6,10 @@ for running the OAuth plugin end to end without DataRobot or GitHub.
 
 Then run the app with
 
-    OAUTH_PROVIDERS=github=mock-github OAUTH_ENDPOINT=http://localhost:8766/api/v2 \\
+    OAUTH_ENDPOINT=http://localhost:8766/api/v2 \\
     OAUTH_EXAMPLE_TOOLS=true GITHUB_API_URL=http://localhost:8766 uv run uvicorn backend.main:app --port 8765
+
+and ``oauth: {providers: [{name: github, id: mock-github}]}`` in ``workflow.yaml``.
 
 ``/api/v2/externalOAuth/`` (camelCase, as the platform answers; every call needs a Bearer token,
 which is never logged or echoed):

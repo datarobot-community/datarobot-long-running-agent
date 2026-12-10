@@ -24,7 +24,7 @@ guards after it, by rewriting graph state.
   unavailable one (the run ends either way).
 - Each stage's guard metrics go out as a ``CUSTOM`` AG-UI event, ``MODERATIONS_EVENT``.
 
-- Tool stage (``awrap_tool_call``, only with a ``tool_moderator``, i.e. ``MODERATION_TOOL_CONFIG``):
+- Tool stage (``awrap_tool_call``, only with a ``tool_moderator``, i.e. ``guardrails.tool_moderation``):
   on each ``ToolMessage`` a tool returns, before the model sees it (POL-1). ``block`` withholds
   it (``TOOL_WITHHELD``, ``status="error"``, same ``tool_call_id``), ``replace`` swaps its text,
   ``pass`` marks it. ``unavailable`` withholds it (``TOOL_UNCHECKED``) unless the tool config's
@@ -54,6 +54,7 @@ import logging
 from dataclasses import replace
 from typing import Any, override
 
+from datarobot_opentelemetry.semconv.traces import SpanAttributes
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.callbacks import adispatch_custom_event
 from langchain_core.messages import ToolMessage
@@ -161,7 +162,11 @@ class GuardrailsMiddleware(AgentMiddleware):
         if is_moderated(result) or not result.text:
             return result
         verdict = await self.tool_moderator.tool(
-            result.text, {"gen_ai.tool.name": result.name or "", "gen_ai.tool.call.id": result.tool_call_id or ""}
+            result.text,
+            {
+                SpanAttributes.GEN_AI_TOOL_NAME: result.name or "",
+                SpanAttributes.GEN_AI_TOOL_CALL_ID: result.tool_call_id or "",
+            },
         )
         if verdict.action == "block":
             withheld = marked(result, "tool", "block", TOOL_WITHHELD.format(verdict.text or "blocked"))

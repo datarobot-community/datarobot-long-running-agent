@@ -8,7 +8,9 @@
   the turn, on any replica, reuses the exact recall instead of searching again (CTX-2). A
   failure or timeout is logged, records nothing and means no memories for that run; a retry of
   the turn (a new run, e.g. after RUN_ERROR) searches again. ``before_agent`` doesn't run on a
-  resume from an interrupt, so a resumed turn keeps its recall.
+  resume from an interrupt, so a resumed turn keeps its recall. A recall with memories also
+  goes to the live stream as a ``CUSTOM`` event, ``MEMORY_RECALL_EVENT``, so the UI can show
+  them under the user message: ``{"messageId": <user message id>, "memories": [str, ...]}``.
 - ``awrap_model_call`` appends the recorded block to the system message of each model request
   whose latest user message (and user scope) matches it; it never searches. The block reaches
   the model but never the messages or the saved thread history. Cost: the ``before_agent`` node
@@ -34,6 +36,7 @@ extracts. The general-purpose and declarative subagents never get this middlewar
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections import OrderedDict
@@ -42,6 +45,7 @@ from typing import Annotated, Any, NotRequired, override
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import AgentState, PrivateStateAttr
+from langchain_core.callbacks import adispatch_custom_event
 from langgraph.config import get_config
 from opentelemetry import trace
 
@@ -52,6 +56,7 @@ logger = logging.getLogger(__name__)
 _tracer = trace.get_tracer("agent-app.mem0")
 
 CACHE_SIZE = 1024
+MEMORY_RECALL_EVENT = "memory_recall"
 
 
 class Mem0State(AgentState):
@@ -79,6 +84,8 @@ class Mem0Middleware(AgentMiddleware):
         agent_id: str,
         top_k: int = 5,
         max_chars: int = 2000,
+        threshold: float | None = None,
+        rerank: bool = False,
         recall_timeout: float = 1.0,
         cache_size: int = CACHE_SIZE,
     ) -> None:
@@ -88,6 +95,8 @@ class Mem0Middleware(AgentMiddleware):
         self.agent_id = agent_id
         self.top_k = top_k
         self.max_chars = max_chars
+        self.threshold = threshold
+        self.rerank = rerank
         self.recall_timeout = recall_timeout
         self.cache_size = cache_size
         self._extracted: OrderedDict[str, None] = OrderedDict()
@@ -108,7 +117,15 @@ class Mem0Middleware(AgentMiddleware):
         with _tracer.start_as_current_span("mem0.search") as span:
             try:
                 hits = await asyncio.wait_for(
-                    gateway.search(query, user_id=scope, agent_id=self.agent_id, top_k=self.top_k), self.recall_timeout
+                    gateway.search(
+                        query,
+                        user_id=scope,
+                        agent_id=self.agent_id,
+                        top_k=self.top_k,
+                        threshold=self.threshold,
+                        rerank=self.rerank,
+                    ),
+                    self.recall_timeout,
                 )
                 outcome = "ok"
             except TimeoutError:
@@ -119,7 +136,8 @@ class Mem0Middleware(AgentMiddleware):
                 logger.warning("mem0 recall failed (%s); continuing without memories", describe_error(exc))
             recall_ms = round((time.monotonic() - started) * 1000, 1)
             span.set_attributes({"mem0.recall_ms": recall_ms, "mem0.hits": len(hits), "mem0.outcome": outcome})
-        logger.debug("mem0 recall: %s, %d hit(s), %.1f ms", outcome, len(hits), recall_ms)
+        scores = [hit.get("score") for hit in hits]
+        logger.info("mem0 recall: %s, %d hit(s), scores %s, %.1f ms", outcome, len(hits), scores, recall_ms)
         return format_block(hits, self.top_k, self.max_chars), outcome == "ok"
 
     @override
@@ -135,6 +153,10 @@ class Mem0Middleware(AgentMiddleware):
         block, ok = await self._search(key["user"], user)
         if not ok:  # record nothing: a retry of the turn must search again
             return None
+        if block:
+            memories = [line.removeprefix("- ") for line in block.splitlines()[1:]]
+            with contextlib.suppress(Exception):  # outside a run (unit tests) there is no stream
+                await adispatch_custom_event(MEMORY_RECALL_EVENT, {"messageId": key["key"], "memories": memories})
         return {"mem0_recall": {**key, "block": block}}
 
     @override

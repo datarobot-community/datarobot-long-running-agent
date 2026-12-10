@@ -9,21 +9,25 @@ import asyncio
 import base64
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
 
 from backend.loader import ReadOnlyFilesystemBackend
+from core.credentials import CredentialSpec
 from core.hooks import PluginContext
 from plugins.git_repos import GitReposPlugin, gitcmd
 from plugins.git_repos import plugin as git_repos_plugin
-from plugins.git_repos.cache import RepoCache, RepoRef, allowed, scope_key, validate_ref
+from plugins.git_repos.cache import RepoCache, RepoRef, allowed, dir_size, scope_key, validate_ref
 from plugins.git_repos.gitcmd import GitError, classify, normalize_base_url, redact, run_git, secret_forms, summarize
-from tests.fakes.git_http_server import SETUP_ENV, TOKEN, branch, commit, git_server, head  # noqa: F401 - fixture
+from tests.conftest import env_settings, fake_settings
+from tests.fakes.git_http_server import SETUP_ENV, TOKEN, branch, commit, git, git_server, head  # noqa: F401 - fixture
 
 B64 = base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
 FORMS = (TOKEN, B64, quote(TOKEN, safe=""), f"x-access-token:{TOKEN}")
@@ -110,7 +114,17 @@ def test_summarize_keeps_only_gits_own_lines_redacted_and_short():
             "forbidden",
         ),
         ("remote:\nfatal: unable to access 'x': The requested URL returned error: 403", "auth"),
-        ("fatal: unable to access 'x': Could not resolve host: github.com", "failed"),
+        ("fatal: unable to access 'x': Could not resolve host: github.com", "transient"),
+        ("fatal: unable to access 'x': The requested URL returned error: 503", "transient"),
+        ("error: RPC failed; curl 56 Recv failure: Connection reset by peer\nfatal: early EOF", "transient"),
+        ("fatal: unable to access 'https://h/': CONNECT tunnel failed, response 502", "transient"),
+        ("fatal: unable to access 'https://h/': Could not resolve proxy: px.local", "transient"),
+        ("error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500\nfatal: early EOF", "failed"),
+        ("error: RPC failed; curl 22 The requested URL returned error: 500", "failed"),
+        ("error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503\nfatal: early EOF", "transient"),
+        ("error: The requested URL returned error: 502\nerror: The requested URL returned error: 500", "failed"),
+        ("error: The requested URL returned error: 500\nerror: The requested URL returned error: 502", "failed"),
+        ("error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: early EOF", "auth"),
     ],
 )
 def test_classify(stderr, kind):
@@ -411,6 +425,35 @@ async def test_other_failures_keep_the_last_good_tree(tmp_path, git_server, fail
     assert await cache.ensure(ADA, WIDGETS, TOKEN) == (tree, sha)
 
 
+async def no_wait(delay: float) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "fetches", "kind"),
+    [(503, "", 2, None), (429, "", 4, "rate_limited"), (403, "remote: API rate limit exceeded\n", 1, "rate_limited")],
+    ids=["503 once", "429 past the retries", "403 rate limit"],
+)
+async def test_a_fetch_retries_a_transient_failure_or_a_429(tmp_path, git_server, status, body, fetches, kind):  # noqa: F811
+    """A retried fetch still reports its progress."""
+    lines: list[str] = []
+
+    async def on_progress(text: str) -> None:
+        lines.append(text)
+
+    cache = RepoCache(tmp_path / "repos", base_url=git_server.url, sleep=no_wait)
+    git_server.status_override, git_server.override_body = status, body
+    git_server.overrides = 1 if kind is None else None
+    if kind is None:
+        await cache.ensure(ADA, WIDGETS, TOKEN, on_progress=on_progress)
+        assert lines
+    else:
+        with pytest.raises(GitError) as info:
+            await cache.ensure(ADA, WIDGETS, TOKEN)
+        assert info.value.kind == kind
+    assert len([r for r in git_server.requests if r.method == "GET" and "git-upload-pack" in r.query]) == fetches
+
+
 @pytest.mark.parametrize(
     ("status", "body", "kind"),
     [
@@ -482,17 +525,50 @@ async def test_timeout_kills_the_process_group_and_cleans(tmp_path, git_server):
 
 async def test_size_limit_while_fetching(tmp_path, git_server):  # noqa: F811
     commit(git_server.root, "acme/widgets", {"blob.bin": os.urandom(3 * 1024 * 1024)})
-    cache = RepoCache(tmp_path / "repos", base_url=git_server.url, max_bytes=1024 * 1024)
+    cache = RepoCache(tmp_path / "repos", base_url=git_server.url, max_bytes=1024 * 1024, max_file_bytes=10 << 20)
     with pytest.raises(GitError) as info:
         await cache.ensure(ADA, WIDGETS, TOKEN)
     assert info.value.kind == "too_large"
     assert not cache.git_dir(ADA, WIDGETS).exists() and cache.trees(ADA, WIDGETS) == []
 
 
+async def test_files_over_the_file_limit_are_never_fetched(tmp_path, git_server):  # noqa: F811
+    commit(git_server.root, "acme/widgets", {"big.bin": os.urandom(3 * 1024 * 1024)})
+    cache = RepoCache(tmp_path / "repos", base_url=git_server.url, max_file_bytes=1024 * 1024)
+    tree, _ = await cache.ensure(ADA, WIDGETS, TOKEN)
+    assert (tree / "README.md").is_file() and not (tree / "big.bin").exists()
+    assert dir_size(cache.git_dir(ADA, WIDGETS)) < 1024 * 1024
+
+
+async def test_the_file_limit_holds_when_the_server_ignores_the_filter(tmp_path, git_server):  # noqa: F811
+    commit(git_server.root, "acme/widgets", {"big.bin": os.urandom(3 * 1024 * 1024)})
+    git("config", "uploadpack.allowFilter", "false", cwd=git_server.root / "acme/widgets.git")
+    cache = RepoCache(tmp_path / "repos", base_url=git_server.url, max_file_bytes=1024 * 1024)
+    tree, _ = await cache.ensure(ADA, WIDGETS, TOKEN)
+    assert (tree / "README.md").is_file() and not (tree / "big.bin").exists()
+
+
+async def test_stdin_is_fed_while_progress_is_read(tmp_path):
+    lines: list[str] = []
+
+    async def progress(text: str) -> None:
+        lines.append(text)
+
+    oid = await run_git(
+        ["hash-object", "--stdin"],
+        home=tmp_path / "home",
+        base_url="https://h/",
+        stdin=b"x",
+        on_progress=progress,
+        timeout=10,
+    )
+    assert oid.strip() == "c1b0730e0133447badcfd47fd144e254807b06e1"
+
+
 async def test_size_limit_on_the_unpacked_tree(tmp_path, git_server):  # noqa: F811
     """A tiny, well-compressed pack that would expand past the limit at checkout."""
     commit(git_server.root, "acme/widgets", {"zeros.bin": b"\0" * (4 * 1024 * 1024)})
-    cache = RepoCache(tmp_path / "repos", base_url=git_server.url, max_bytes=1024 * 1024)
+    cache = RepoCache(tmp_path / "repos", base_url=git_server.url, max_bytes=1024 * 1024, max_file_bytes=10 << 20)
     with pytest.raises(GitError) as info:
         await cache.ensure(ADA, WIDGETS, TOKEN)
     assert info.value.kind == "too_large" and cache.trees(ADA, WIDGETS) == []
@@ -549,8 +625,12 @@ def runtime_for(scope: str | None):
 
 
 async def test_route_factory(tmp_path, git_server):  # noqa: F811
-    plugin = GitReposPlugin(allowed="acme/*", repos_dir=tmp_path / "repos", base_url=git_server.url)
-    plugin.agent_backend_routes(PluginContext(settings=None, memory=None, read_only_backend=ReadOnlyFilesystemBackend))
+    plugin = GitReposPlugin()
+    section = {"allowed": ["acme/*"], "dir": str(tmp_path / "repos"), "base_url": git_server.url}
+    settings = fake_settings([plugin], git_repos=section)
+    plugin.agent_backend_routes(
+        PluginContext(settings=settings, memory=None, read_only_backend=ReadOnlyFilesystemBackend)
+    )
     assert plugin.route(None) is None and plugin.route(runtime_for(None)) is None
     assert plugin.route(runtime_for(ADA)) is None
     assert not (tmp_path / "repos").exists()  # no clone: nothing created on disk
@@ -564,19 +644,35 @@ async def test_route_factory(tmp_path, git_server):  # noqa: F811
 
 
 def test_plugin_config(monkeypatch, tmp_path):
-    for name in ("REPOS_ALLOWED", "REPOS_DIR", "REPOS_BASE_URL", "REPOS_PROVIDER"):
-        monkeypatch.delenv(name, raising=False)
-    with pytest.raises(ValueError, match="REPOS_ALLOWED"):
-        git_repos_plugin()
-    plugin = GitReposPlugin(repos_dir=tmp_path, allowed="acme/*")
-    assert plugin.spec.provider == "github" and len(plugin.agent_tools(context=None)) == 1
-    monkeypatch.setenv("REPOS_ALLOWED", "acme/*, other/x")
-    monkeypatch.setenv("REPOS_PROVIDER", "ghe")
-    plugin = git_repos_plugin()
-    assert plugin.allowed == ["acme/*", "other/x"] and plugin.spec.provider == "ghe"
-    monkeypatch.setenv("REPOS_BASE_URL", "http://github.com")
-    with pytest.raises(ValueError):
-        GitReposPlugin().agent_backend_routes(context=None)  # a bad base URL fails startup
+    plugin = GitReposPlugin()
+    for section in ({"allowed": []}, {"allowed": ["acme/*"], "nope": 1}, {"allowed": ["a/b"], "timeout": 0}):
+        with pytest.raises(ValueError, match="git_repos"):
+            fake_settings([plugin], git_repos=section)
+    assert fake_settings([plugin]).git_repos.allowed == ["datarobot-oss/datarobot-agent-skills", "datarobot-oss/cli"]
+    settings = fake_settings([plugin], git_repos={"allowed": ["acme/*", "other/x"]})
+    assert settings.git_repos.allowed == ["acme/*", "other/x"]
+    context = PluginContext(settings=settings, memory=None)
+    assert len(plugin.agent_tools(context=context)) == 1 and plugin.spec == CredentialSpec("token", "github")
+    for name, value in {
+        "REPOS_ALLOWED": "acme/*",
+        "REPOS_PROVIDER": "ghe",
+        "REPOS_BASE_URL": "http://github.com",
+        "REPOS_DIR": str(tmp_path),
+        "REPOS_TIMEOUT": "20",
+        "REPOS_MAX_MB": "50",
+    }.items():
+        monkeypatch.setenv(name, value)
+    settings = env_settings([git_repos_plugin()])
+    section = settings.git_repos
+    assert (section.allowed, section.provider, section.dir, section.timeout, section.max_mb) == (
+        ["acme/*"],
+        "ghe",
+        str(tmp_path),
+        20,
+        50,
+    )
+    with pytest.raises(ValueError):  # a bad base URL fails startup
+        git_repos_plugin().agent_backend_routes(context=PluginContext(settings=settings, memory=None))
 
 
 async def test_size_watchdog_kills_a_growing_git(tmp_path):
@@ -606,5 +702,27 @@ async def test_size_watchdog_kills_a_growing_git(tmp_path):
     assert info.value.kind == "too_large" and asyncio.get_running_loop().time() - started < 10
     child = int(marker.read_text())
     await asyncio.sleep(0.2)
-    with pytest.raises(ProcessLookupError):
-        os.kill(child, 0)  # the grandchild died with the group
+    try:
+        os.kill(child, 0)
+    except ProcessLookupError:
+        return  # the grandchild died with the group
+    # Or it is a zombie: in a container whose PID 1 doesn't reap, a killed orphan stays one.
+    assert Path(f"/proc/{child}/stat").read_text().split()[2] == "Z"
+
+
+def test_clone_repo_names_the_allowlist(tmp_path):
+    from plugins.git_repos.cache import RepoCache
+    from plugins.git_repos.tools import make_clone_repo
+
+    tool = make_clone_repo(RepoCache(tmp_path), CredentialSpec("token", "github"), ["acme/*", "x/y"])
+    assert tool.description.endswith("can be cloned: acme/*, x/y.")
+
+
+async def test_fetch_progress_reaches_the_callback(cache):
+    lines: list[str] = []
+
+    async def on_progress(text: str) -> None:
+        lines.append(text)
+
+    await cache.ensure(ADA, WIDGETS, TOKEN, on_progress=on_progress)
+    assert lines and all(re.match(r"(Enumerating|Counting|Compressing|Receiving|Resolving)", t) for t in lines), lines

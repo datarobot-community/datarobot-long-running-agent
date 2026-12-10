@@ -22,16 +22,16 @@ from backend.extensions import hookimpl
 from backend.loader import Profile
 from backend.platform.credentials import Credential, CredentialNeeded, CredentialSpec, requires_credential
 from backend.platform.identity import Caller
-from backend.server.factory import create_app
+from backend.server.factory import build_services, create_app
 from plugins.mcp import MCPPlugin
 from plugins.mcp.auth_context import HEADER
 from plugins.mcp.middleware import CREDENTIAL_HINT
 from tests.backend.platform.test_credentials_run import _decoded
+from tests.backend.test_plugin_host import PLUGIN_ENV
 from tests.conftest import fake_settings
 from tests.fakes.gateway import FakeGateway, ok, tool_call, tool_calls
-from tests.fakes.runner_rig import Rig, install, run
+from tests.fakes.runner_rig import FAST, Rig, install, run
 from tests.plugins.mcp.server import SECRET, closed_port_url
-from tests.plugins.test_plugin_store import PLUGIN_ENV
 
 CATALOG = {"catalog_list_datastores", "catalog_browse_datastore", "catalog_query_datastore"}
 QUERY = "catalog_query_datastore"
@@ -40,7 +40,7 @@ DR = CredentialSpec("token", "datarobot")
 
 @pytest.fixture
 async def rig(fake, monkeypatch, stub_server, spans):  # noqa: F811
-    for name in (*PLUGIN_ENV, "SESSION_SECRET_KEY", "MCP_FORWARD_PROVIDERS", "MCP_TIMEOUT"):
+    for name in (*PLUGIN_ENV, "SESSION_SECRET_KEY", "MCP_TIMEOUT"):
         monkeypatch.delenv(name, raising=False)
     gateway = FakeGateway()
     install(monkeypatch, gateway, fake)
@@ -51,12 +51,35 @@ async def rig(fake, monkeypatch, stub_server, spans):  # noqa: F811
 
 
 def plugin(rig, **kwargs) -> MCPPlugin:
-    return MCPPlugin(**{"servers": f"stub={rig.stub.url}", "secret": SECRET, "forward_providers": "", **kwargs})
+    return MCPPlugin(**kwargs)
+
+
+def stub(rig, **fields: Any) -> dict[str, Any]:
+    """The stub's entry in ``mcp.servers``."""
+    return {"stub": {"url": rig.stub.url, **fields}}
 
 
 @asynccontextmanager
-async def started(rig, *extra, mcp: MCPPlugin | None = None, **overrides):
-    services = rig.services((*extra, mcp or plugin(rig)), **overrides)
+async def started(
+    rig,
+    *extra,
+    mcp: MCPPlugin | None = None,
+    servers: dict[str, Any] | None = None,
+    header_providers: tuple[str, ...] = (),
+    xaa: dict[str, Any] | None = None,
+    timeout: float | None = None,
+    **overrides,
+):
+    """The app's services with ``servers`` (default: the stub) as workflow.yaml's ``mcp.servers``."""
+    plugins = (*extra, mcp or plugin(rig))
+    sections: dict[str, Any] = {"mcp": {"servers": servers or stub(rig), **({"timeout": timeout} if timeout else {})}}
+    sections["credentials"] = {"header_providers": list(header_providers)}
+    if xaa is not None:
+        sections["xaa"] = xaa
+    values = {**FAST, "session_secret_key": SECRET, **rig.overrides, **overrides, **sections}
+    settings = fake_settings(plugins, **values)
+    services = build_services(settings, plugins)
+    rig.built.append(services)
     async with services.extensions.lifespan():
         yield services
 
@@ -154,7 +177,7 @@ async def test_concurrent_callers_send_their_own_headers(rig, source):
     extra: tuple = (ResolverPlugin(WhoResolver()),)
     overrides: dict[str, Any] = {}
     if source == "forwarded-header":
-        extra, overrides = (), {"credential_header_providers": "datarobot"}
+        extra, overrides = (), {"header_providers": ("datarobot",)}
         alice = Caller("alice", "user:a", headers={"x-datarobot-datarobot-access-token": "tok-alice"})
         bob = Caller("bob", "user:b", headers={"x-datarobot-datarobot-access-token": "tok-bob"})
     async with started(rig, *extra, **overrides) as services:
@@ -186,23 +209,21 @@ async def test_provider_tokens_are_forwarded_only_when_opted_in(rig):
     caller = Caller("u", "user:u", headers={"x-datarobot-probe-access-token": "probe-tok"})
     for forward, expected in (("probe", "probe-tok"), ("", None)):
         rig.stub.recorder.reset()
-        mcp = plugin(rig, forward_providers=forward)
-        async with started(rig, mcp=mcp, credential_header_providers="probe") as services:
+        servers = stub(rig, forward_providers=[forward] if forward else [])
+        async with started(rig, servers=servers, header_providers=("probe",)) as services:
             rig.gateway.script(query(), ok("done"))
             assert (await run(services, f"t-{forward}", "q", caller=caller)).finished
         (call,) = rig.stub.calls(QUERY)
         assert call["headers"].get("x-datarobot-probe-access-token") == expected
     # Opted in at the plugin but readable by no resolver: a dead configuration, refused at startup.
-    with pytest.raises(ValueError, match="MCP_FORWARD_PROVIDERS 'probe' needs the 'probe' token"):
-        async with started(rig, mcp=plugin(rig, forward_providers="probe")):
+    with pytest.raises(ValueError, match="MCP server 'stub' forward_providers 'probe' needs the 'probe' token"):
+        async with started(rig, servers=stub(rig, forward_providers=["probe"])):
             pass
 
 
 async def test_forwarded_provider_the_request_lacks_is_left_out(rig):
     """Readable by the chain (header provider) but not on this request: nothing to forward."""
-    async with started(
-        rig, mcp=plugin(rig, forward_providers="probe"), credential_header_providers="probe"
-    ) as services:
+    async with started(rig, servers=stub(rig, forward_providers=["probe"]), header_providers=("probe",)) as services:
         rig.gateway.script(query(), ok("done"))
         await run(services, "t-x", "q")
     assert "x-datarobot-probe-access-token" not in rig.stub.calls(QUERY)[0]["headers"]
@@ -224,7 +245,7 @@ async def test_missing_credential_is_a_readable_tool_error_not_a_run_error(rig, 
 
 async def test_unreachable_server_leaves_the_tools_out(rig, caplog):
     caplog.set_level(logging.WARNING)
-    async with started(rig, mcp=plugin(rig, servers=f"down={closed_port_url()}")) as services:
+    async with started(rig, servers={"down": {"url": closed_port_url()}}) as services:
         rig.gateway.script(ok("hi"))
         assert (await run(services, "t1", "hello")).finished
     assert not CATALOG & set(model_tools(rig.gateway.requests[0]))
@@ -232,8 +253,9 @@ async def test_unreachable_server_leaves_the_tools_out(rig, caplog):
 
 
 def test_unreachable_server_does_not_stop_app_startup(rig, monkeypatch):
-    mcp = plugin(rig, servers=f"down={closed_port_url()}")
-    with TestClient(create_app(fake_settings(agent_profile="bare"), [mcp])) as client:
+    mcp = plugin(rig)
+    settings = fake_settings([mcp], agent_profile="bare", mcp={"servers": {"down": {"url": closed_port_url()}}})
+    with TestClient(create_app(settings, [mcp])) as client:
         assert client.get("/api/health").status_code in (200, 404)
 
 
@@ -244,10 +266,10 @@ async def test_listing_is_bounded_in_total(rig, monkeypatch):
         await asyncio.sleep(30)
 
     monkeypatch.setattr(client, "_list_tools", hang)
-    mcp = plugin(rig, servers=f"a={rig.stub.url},b={rig.stub.url}", timeout=0.3)
+    servers = {"a": stub(rig)["stub"], "b": stub(rig)["stub"]}
     loop = asyncio.get_running_loop()
     began = loop.time()
-    async with started(rig, mcp=mcp) as services:
+    async with started(rig, servers=servers, timeout=0.3) as services:
         rig.gateway.script(ok("hi"))
         assert (await run(services, "t1", "hello")).finished
     assert loop.time() - began < 1.5
@@ -306,7 +328,7 @@ async def _app_headers() -> dict[str, str]:
 
 async def test_a_call_that_hangs_is_cut_off(rig, monkeypatch):
     monkeypatch.setenv("MOCK_SLOW_SECONDS", "3")
-    async with started(rig, mcp=plugin(rig, timeout=0.5)) as services:
+    async with started(rig, timeout=0.5) as services:
         rig.gateway.script(query("ds-slow"), ok("Slow."))
         result = await run(services, "t1", "q")
     assert result.finished and result.elapsed < 5
@@ -377,7 +399,7 @@ async def test_app_token_fallback_does_not_silence_other_tools_credential_prompt
 
 async def test_strict_identity_drops_the_app_token_fallback(rig, monkeypatch):
     # A per-user DataRobot source (header) passes the startup check; this request doesn't carry it.
-    async with started(rig, strict_identity=True, credential_header_providers="datarobot") as services:
+    async with started(rig, strict_identity=True, header_providers=("datarobot",)) as services:
         rig.gateway.script(query(), ok("done"))
         await run(services, "t1", "q")
     # No caller token: nothing is listed with the app's, so the model is offered no MCP tool.
@@ -453,8 +475,8 @@ async def test_no_token_or_signed_context_anywhere(rig, fake, caplog, spans, cap
     async with started(
         rig,
         ResolverPlugin(resolver),
-        mcp=plugin(rig, forward_providers="probe"),
-        credential_header_providers="probe",
+        servers=stub(rig, forward_providers=["probe"]),
+        header_providers=("probe",),
         otel_capture_message_content=capture,
     ) as services:
         rig.gateway.script(query(), ok("ACME."))

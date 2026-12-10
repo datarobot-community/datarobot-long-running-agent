@@ -1,6 +1,6 @@
 """``RepoCache``: shallow clones of hosted git repositories, one set per caller, on local disk.
 
-Layout under ``root`` (``REPOS_DIR``, created 0700)::
+Layout under ``root`` (``git_repos.dir``, created 0700)::
 
     _home/                                  git's HOME (empty; no user config is read)
     _git/<scope hash>/<owner>/<name>/       the git dir (objects, config with the plain URL)
@@ -26,13 +26,17 @@ out into a staging dir and renamed into place, so a tree path exists only once c
 Calls for one (caller, repo) are serialized in-process (``asyncio.Lock``) and across processes
 on the same disk (``fcntl.flock``).
 
+Each fetch is shallow (depth 1) and filtered (``--filter=blob:limit=<max_file_bytes>``): larger
+files are never downloaded and are left out of the checkout, which lists only the files the fetch
+brought. ``GIT_NO_LAZY_FETCH`` (gitcmd) keeps git from fetching them later.
+
 The cache is per replica and not durable: a restart or another replica clones again. Each
 (caller, repo) keeps its ``max_trees`` most recently ensured commits (older trees are
 retired); there is no other quota beyond the per-repo ``max_bytes`` (on what one fetch adds,
 then on the unpacked tree size before checkout). A git dir only grows (no gc), so one that has
 passed ``max_bytes`` is dropped and fetched afresh rather than failing every later fetch.
 
-Mechanics: imports only the standard library and ``gitcmd``.
+Mechanics: imports only the standard library, ``gitcmd`` and ``core.retries``.
 """
 
 from __future__ import annotations
@@ -47,9 +51,11 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+from core.retries import retrying
 
 from .gitcmd import GitError, dir_size, normalize_base_url, run_git
 
@@ -148,15 +154,19 @@ class RepoCache:
         base_url: str = "https://github.com",
         timeout: float = 120.0,
         max_bytes: int = 500 * 1024 * 1024,
+        max_file_bytes: int = 1024 * 1024,
         max_trees: int = 4,
         git_bin: str = "git",
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.root = Path(root)
         self.base_url = normalize_base_url(base_url)  # https, or http to loopback only
         self.timeout = timeout
         self.max_bytes = max_bytes
+        self.max_file_bytes = max_file_bytes
         self.max_trees = max(1, max_trees)
         self.git_bin = git_bin
+        self._sleep = sleep
         self._locks: dict[tuple[str, RepoRef], asyncio.Lock] = {}
 
     # ── paths ──
@@ -184,7 +194,15 @@ class RepoCache:
         return f"{self.base_url}{repo.full_name}.git"
 
     # ── git ──
-    async def git(self, *argv: str, token: str | None = None, watch: Path | None = None, env=None) -> str:
+    async def git(
+        self,
+        *argv: str,
+        token: str | None = None,
+        watch: Path | None = None,
+        env=None,
+        stdin: bytes | None = None,
+        on_progress: Callable[[str], Awaitable[None]] | None = None,
+    ) -> str:
         return await run_git(
             argv,
             home=self.root / "_home",
@@ -195,6 +213,8 @@ class RepoCache:
             watch=watch,
             env=env,
             git_bin=self.git_bin,
+            stdin=stdin,
+            on_progress=on_progress,
         )
 
     async def check_ref_format(self, ref: str) -> None:
@@ -218,10 +238,17 @@ class RepoCache:
             finally:
                 os.close(fd)  # releases the flock
 
-    async def ensure(self, scope: str, repo: RepoRef, token: str, ref: str | None = None) -> tuple[Path, str]:
+    async def ensure(
+        self,
+        scope: str,
+        repo: RepoRef,
+        token: str | None,
+        ref: str | None = None,
+        on_progress: Callable[[str], Awaitable[None]] | None = None,
+    ) -> tuple[Path, str]:
         """Fetch ``ref`` (default: the remote HEAD) of ``repo`` for ``scope`` with ``token`` and
-        check it out read-only; returns (working tree, commit sha). Raises ``GitError``
-        (redacted) or ``ValueError`` (a bad ref)."""
+        check it out read-only (no ``token``: anonymously); returns (working tree, commit sha). Raises ``GitError``
+        (redacted) or ``ValueError`` (a bad ref). ``on_progress`` gets the fetch's progress lines."""
         if ref is not None:
             ref = validate_ref(ref)
             await self.check_ref_format(ref)
@@ -237,27 +264,13 @@ class RepoCache:
                 if fresh:
                     _remove(git_dir)
                     await self._init(git_dir, repo)
-                await self.git(
-                    "--git-dir",
-                    str(git_dir),
-                    "fetch",
-                    "--depth",
-                    "1",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "origin",
-                    "--",
-                    ref or "HEAD",
-                    token=token,
-                    watch=git_dir,
-                )
+                await self._fetch(repo, git_dir, ref or "HEAD", token, on_progress)
                 sha = (
                     await self.git("--git-dir", str(git_dir), "rev-parse", "--verify", "FETCH_HEAD^{commit}")
                 ).strip()
                 tree = self.tree(scope, repo, sha)
                 if not tree.is_dir():
-                    await self._check_size(git_dir, sha)
-                    await self._checkout(scope, git_dir, tree, sha)
+                    await self._checkout(scope, git_dir, tree, sha, await self._fetched_files(git_dir, sha))
                 os.utime(tree)  # newest first for _retire_old
                 self._retire_old(scope, repo)
             except GitError as exc:
@@ -274,42 +287,88 @@ class RepoCache:
                 raise
             return tree, sha
 
+    async def _fetch(
+        self,
+        repo: RepoRef,
+        git_dir: Path,
+        ref: str,
+        token: str | None,
+        on_progress: Callable[[str], Awaitable[None]] | None,
+    ) -> None:
+        """``git fetch`` of ``ref``, retried after a fast transient failure or a 429 (``GitError.retry_reason``;
+        the repo lock is held)."""
+
+        @retrying(f"git fetch {repo.full_name}", logger, lambda exc: getattr(exc, "retry_reason", None), self._sleep)
+        async def fetch() -> None:
+            await self.git(
+                "--git-dir",
+                str(git_dir),
+                "fetch",
+                *(["--progress"] if on_progress else []),
+                "--depth",
+                "1",
+                f"--filter=blob:limit={self.max_file_bytes}",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "origin",
+                "--",
+                ref,
+                token=token,
+                watch=git_dir,
+                on_progress=on_progress,
+            )
+
+        await fetch()
+
     async def _init(self, git_dir: Path, repo: RepoRef) -> None:
         git_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         await self.git("init", "-q", "--bare", str(git_dir))
         await self.git("--git-dir", str(git_dir), "config", "core.bare", "false")
         await self.git("--git-dir", str(git_dir), "remote", "add", "origin", self.remote_url(repo))
 
-    async def _check_size(self, git_dir: Path, sha: str) -> None:
-        """Refuse a tree whose files add up to more than ``max_bytes`` (a small, well
-        compressed pack can expand far beyond it at checkout)."""
-        listing = await self.git("--git-dir", str(git_dir), "ls-tree", "-r", "-l", "--full-tree", sha)
-        total = 0
+    async def _fetched_files(self, git_dir: Path, sha: str) -> list[bytes]:
+        """The paths of ``sha``'s files that the fetch brought: files over ``max_file_bytes`` were
+        filtered out and stay out of the checkout. Refuses a tree whose fetched files add up to
+        more than ``max_bytes`` (a small, well compressed pack can expand far beyond it)."""
+        sizes: dict[str, int] = {}
+        listing = await self.git(
+            "--git-dir",
+            str(git_dir),
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        )
         for line in listing.splitlines():
-            size = line.split("\t", 1)[0].split()[-1]
-            total += int(size) if size.isdigit() else 0
+            oid, kind, size = line.split()
+            if kind == "blob":
+                sizes[oid] = int(size)
+        paths: list[bytes] = []
+        total = 0
+        for entry in (await self.git("--git-dir", str(git_dir), "ls-tree", "-r", "-z", "--full-tree", sha)).split("\0"):
+            meta, _, path = entry.partition("\t")
+            parts = meta.split()
+            # A path that isn't UTF-8 was mangled by decoding and can't be named back to git: skipped.
+            size = sizes.get(parts[2], -1) if len(parts) == 3 and parts[1] == "blob" else -1
+            # A server without filter support sends every file: the limit still holds here.
+            if 0 <= size <= self.max_file_bytes and "\ufffd" not in path:
+                paths.append(path.encode())
+                total += size
         if total > self.max_bytes:
             raise GitError("too_large", "the repository is larger than the size limit")
+        return paths
 
-    async def _checkout(self, scope: str, git_dir: Path, tree: Path, sha: str) -> None:
+    async def _checkout(self, scope: str, git_dir: Path, tree: Path, sha: str, paths: list[bytes]) -> None:
         staging = self.root / "_staging" / scope_key(scope)
         staging.mkdir(mode=0o700, parents=True, exist_ok=True)
         new = staging / f"{uuid.uuid4().hex}"
         index = staging / f"{new.name}.index"
         new.mkdir(mode=0o700)
+        env = {"GIT_INDEX_FILE": str(index)}
+        work = ("--git-dir", str(git_dir), "--work-tree", str(new))
         try:
-            await self.git(
-                "--git-dir",
-                str(git_dir),
-                "--work-tree",
-                str(new),
-                "checkout",
-                "--quiet",
-                "--force",
-                "--detach",
-                sha,
-                env={"GIT_INDEX_FILE": str(index)},
-            )
+            await self.git(*work, "read-tree", sha, env=env)
+            if paths:
+                await self.git(*work, "checkout-index", "-z", "--stdin", env=env, stdin=b"\0".join(paths) + b"\0")
             tree.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.rename(new, tree)  # under the repo lock, and only when ``tree`` doesn't exist
         finally:

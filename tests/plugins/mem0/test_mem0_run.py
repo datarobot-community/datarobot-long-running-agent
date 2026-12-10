@@ -12,11 +12,11 @@ import pytest
 from backend.platform.identity import Caller, scope_for
 from backend.platform.threads import thread_key
 from plugins.mem0 import Mem0Plugin
+from tests.backend.test_plugin_host import PLUGIN_ENV
 from tests.fakes.gateway import FakeGateway, ok, tool_call
 from tests.fakes.mem0 import FakeMem0Gateway
 from tests.fakes.memory import SPACE_ID
 from tests.fakes.runner_rig import CALLER, Rig, install, run
-from tests.plugins.test_plugin_store import PLUGIN_ENV
 
 APP = SPACE_ID  # the default MEM0_AGENT_ID is the app's memory space
 FACT = "Favorite color is teal"
@@ -37,14 +37,11 @@ async def rig(fake, monkeypatch):
 
 
 class Started:
-    def __init__(self, rig: Rig, mem0: FakeMem0Gateway, **overrides) -> None:
-        self.mem0 = mem0
-        self.plugin = Mem0Plugin(
-            gateway=mem0,
-            recall_timeout=overrides.pop("recall_timeout", 1.0),
-            extract_timeout=overrides.pop("extract_timeout", 10.0),
-        )
-        self.services = rig.services((self.plugin,), **overrides)
+    def __init__(self, rig: Rig, gateway: FakeMem0Gateway, **overrides) -> None:
+        self.mem0 = gateway
+        self.plugin = Mem0Plugin(gateway=gateway)
+        section = {"recall_timeout": 1.0, "extract_timeout": 10.0, **overrides.pop("mem0", {})}
+        self.services = rig.services((self.plugin,), mem0=section, **overrides)
 
     async def drain(self) -> None:
         await self.plugin.scheduler.drain(10)
@@ -54,8 +51,8 @@ class Started:
 async def started(rig):
     stack = []
 
-    async def make(mem0: FakeMem0Gateway | None = None, **overrides) -> Started:
-        s = Started(rig, mem0 or FakeMem0Gateway(), **overrides)
+    async def make(gateway: FakeMem0Gateway | None = None, **overrides) -> Started:
+        s = Started(rig, gateway or FakeMem0Gateway(), **overrides)
         lifespan = s.services.extensions.lifespan()
         await lifespan.__aenter__()
         stack.append(lifespan)
@@ -98,6 +95,19 @@ async def test_recall_reaches_the_model_and_the_checkpoint_but_not_messages_or_h
     assert recorded["user"] == CALLER.scope and FACT in recorded["block"] and len(recorded["block"]) <= 2000
     history = await s.services.threads.history(CALLER.scope, "t1")
     assert FACT not in json.dumps(history, default=str)
+    recalls = [e.value for e in result.events if e.type.value == "CUSTOM" and e.name == "memory_recall"]
+    assert recalls == [{"messageId": recorded["key"], "memories": [FACT]}]  # the live stream shows them
+    await s.drain()
+
+
+async def test_a_threshold_keeps_unrelated_memories_out(rig, started):
+    mem0 = FakeMem0Gateway()
+    mem0.seed(CALLER.scope, APP, "Interested in black holes")
+    s = await started(mem0, mem0={"threshold": 0.5})
+    rig.gateway.script(ok("Cloning."))
+    result = await run(s.services, "t1", "Clone torvalds/linux")
+    assert result.finished and "black holes" not in system_text(rig.gateway.requests[0])
+    assert not [e for e in result.events if e.type.value == "CUSTOM" and e.name == "memory_recall"]
     await s.drain()
 
 
@@ -185,7 +195,7 @@ async def test_failing_recall_degrades_to_no_memories(rig, started, caplog):
 
 
 async def test_slow_recall_is_bounded_by_the_deadline(rig, started):
-    s = await started(FakeMem0Gateway(delay={"search": 10}), recall_timeout=0.1)
+    s = await started(FakeMem0Gateway(delay={"search": 10}), mem0={"recall_timeout": 0.1})
     rig.gateway.script(ok("Hi."))
     result = await run(s.services, "t1", "Hello")
     assert result.finished and not result.failed and result.elapsed < 2

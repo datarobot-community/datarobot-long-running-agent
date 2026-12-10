@@ -1,9 +1,9 @@
-"""Retry mechanics for the run path: the Memory Service transport and the LLM first-chunk watchdog.
+"""Retry mechanics: ``RetryTransport`` for outbound HTTP clients, and the LLM first-chunk watchdog.
 
 It handles two failure modes (see ``docs/concepts/architecture.md``, "Resilience"):
 
-* ``RetryTransport``: transient Memory Service errors (nginx 502, Envoy "upstream connect
-  error ... reset" 503, dropped connections) would fail the run. This httpx transport
+* ``RetryTransport``: transient errors (nginx 502, Envoy "upstream connect error ...
+  reset" 503, dropped connections) would fail the call. This httpx transport, sync or async,
   retries them with bounded, jittered exponential backoff, honours ``Retry-After`` on 429,
   and stops starting new attempts once a total time budget is spent. Everything else
   (other 4xx, 500) comes back unchanged, so callers keep their error semantics.
@@ -12,7 +12,8 @@ It handles two failure modes (see ``docs/concepts/architecture.md``, "Resilience
   produced no content within a time limit and starts it again, but only while nothing of
   that call has been yielded, so the client never sees duplicated text.
 
-No app imports: this module is mechanics; ``memory.py`` and ``graph.py`` wire it in.
+No app imports: this module is mechanics; ``memory.py``, ``graph.py`` and the factory (as
+``context.retry_transport``) wire it in.
 """
 
 from __future__ import annotations
@@ -46,7 +47,9 @@ RETRY_ERRORS: dict[type[Exception], str] = {
     httpx.ReadTimeout: "read_timeout",
     httpx.ReadError: "read_error",
     httpx.RemoteProtocolError: "protocol",
+    httpx.ProxyError: "proxy",  # the proxy refused the tunnel: nothing reached the server
 }
+CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
 
 
 def retry_after_seconds(value: str | None) -> float | None:
@@ -58,13 +61,12 @@ def retry_after_seconds(value: str | None) -> float | None:
     except ValueError:
         pass
     try:
-        when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+        return max(0.0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+    except TypeError, ValueError, OverflowError:
         return None
-    return max(0.0, when.timestamp() - time.time())
 
 
-class RetryTransport(httpx.AsyncBaseTransport):
+class RetryTransport(httpx.AsyncBaseTransport, httpx.BaseTransport):
     """Retries transient failures of ``inner``.
 
     Retried: connect errors and timeouts, read timeouts and errors, protocol errors, and
@@ -75,14 +77,16 @@ class RetryTransport(httpx.AsyncBaseTransport):
     ``budget + retry_after_max + one attempt``. When retries run out the last response is
     returned (or the last error raised) as is.
 
-    Every HTTP method is retried: callers must keep retried writes harmless (see docs/concepts/architecture.md, "Resilience").
+    Every HTTP method is retried: callers must keep retried writes harmless (see docs/concepts/architecture.md, "Resilience"),
+    or pass ``connect_only`` to retry only ``CONNECT_ERRORS``, after which nothing reached the server.
     ``on_attempt`` runs before every attempt (request counting); ``on_retry(reason, attempt)``
-    before every retry (metrics). ``sleep`` and ``clock`` are for tests.
+    before every retry (metrics). ``sleep`` and ``clock`` are for tests. A sync ``inner`` sleeps with
+    ``time.sleep``; ``on_attempt`` and ``sleep`` are async only.
     """
 
     def __init__(
         self,
-        inner: httpx.AsyncBaseTransport,
+        inner: httpx.AsyncBaseTransport | httpx.BaseTransport,
         *,
         retries: int = 3,
         backoff_base: float = 0.2,
@@ -93,6 +97,7 @@ class RetryTransport(httpx.AsyncBaseTransport):
         on_retry: Callable[[str, int], None] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        connect_only: bool = False,
     ) -> None:
         self.inner = inner
         self.retries = retries
@@ -104,9 +109,49 @@ class RetryTransport(httpx.AsyncBaseTransport):
         self._on_retry = on_retry
         self._sleep = sleep
         self._clock = clock
+        self.connect_only = connect_only
 
-    def _backoff(self, retry: int) -> float:
-        return random.uniform(0, min(self.backoff_max, self.backoff_base * 2**retry))
+    def _backoff(self, attempt: int) -> float:
+        return random.uniform(0, min(self.backoff_max, self.backoff_base * 2**attempt))
+
+    def _reason(
+        self, attempt: int, started: float, response: httpx.Response | None, error: Exception | None
+    ) -> str | None:
+        """Why this outcome is retried, or None to return the response (or raise the error) as is."""
+        if error is not None:
+            if self.connect_only and not isinstance(error, CONNECT_ERRORS):
+                return None
+            reason = next(r for cls, r in RETRY_ERRORS.items() if isinstance(error, cls))
+        elif self.connect_only or response is None or response.status_code not in RETRY_STATUSES:
+            return None
+        else:
+            reason = str(response.status_code)
+        if attempt >= self.retries or (self.budget is not None and self._clock() - started >= self.budget):
+            return None
+        return reason
+
+    def _delay(self, request: httpx.Request, attempt: int, response: httpx.Response | None, reason: str) -> float:
+        """Seconds before the retry, logged and reported to ``on_retry``."""
+        delay = self._backoff(attempt)
+        if (
+            response is not None
+            and response.status_code == 429
+            and (after := retry_after_seconds(response.headers.get("retry-after"))) is not None
+        ):
+            delay = min(max(after, delay), self.retry_after_max)
+        logger.warning(
+            "Retrying %s %s%s after %s (retry %d/%d, in %.2fs)",
+            request.method,
+            request.url.host,
+            request.url.path,
+            reason,
+            attempt + 1,
+            self.retries,
+            delay,
+        )
+        if self._on_retry is not None:
+            self._on_retry(reason, attempt + 1)
+        return delay
 
     @override
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -117,47 +162,53 @@ class RetryTransport(httpx.AsyncBaseTransport):
             if self._on_attempt is not None:
                 await self._on_attempt(request)
             response: httpx.Response | None = None
+            error: Exception | None = None
             try:
-                response = await self.inner.handle_async_request(request)
+                response = await cast(httpx.AsyncBaseTransport, self.inner).handle_async_request(request)
             except tuple(RETRY_ERRORS) as exc:
-                error: Exception | None = exc
-                reason = next(r for cls, r in RETRY_ERRORS.items() if isinstance(exc, cls))
-            else:
-                if response.status_code not in RETRY_STATUSES:
-                    return response
-                error = None
-                reason = str(response.status_code)
-            last = attempt >= self.retries or (self.budget is not None and self._clock() - started >= self.budget)
-            if last:
+                error = exc
+            if (reason := self._reason(attempt, started, response, error)) is None:
                 if error is not None:
                     raise error
                 assert response is not None  # no error, so the request returned a response
                 return response
-            delay = self._backoff(attempt)
+            delay = self._delay(request, attempt, response, reason)
             if response is not None:
-                if (
-                    response.status_code == 429
-                    and (after := retry_after_seconds(response.headers.get("retry-after"))) is not None
-                ):
-                    delay = min(max(after, delay), self.retry_after_max)
                 await response.aclose()
             attempt += 1
-            logger.warning(
-                "Retrying %s %s after %s (retry %d/%d, in %.2fs)",
-                request.method,
-                request.url.path,
-                reason,
-                attempt,
-                self.retries,
-                delay,
-            )
-            if self._on_retry is not None:
-                self._on_retry(reason, attempt)
             await self._sleep(delay)
 
     @override
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        request.read()  # a replayable body
+        started = self._clock()
+        attempt = 0
+        while True:
+            response: httpx.Response | None = None
+            error: Exception | None = None
+            try:
+                response = cast(httpx.BaseTransport, self.inner).handle_request(request)
+            except tuple(RETRY_ERRORS) as exc:
+                error = exc
+            if (reason := self._reason(attempt, started, response, error)) is None:
+                if error is not None:
+                    raise error
+                assert response is not None  # no error, so the request returned a response
+                return response
+            delay = self._delay(request, attempt, response, reason)
+            if response is not None:
+                response.close()
+            attempt += 1
+            time.sleep(delay)
+
+    @override
     async def aclose(self) -> None:
-        await self.inner.aclose()
+        await cast(httpx.AsyncBaseTransport, self.inner).aclose()
+
+    @override
+    def close(self) -> None:
+        # httpx's BaseTransport.close does nothing, so the inner pool would never close.
+        cast(httpx.BaseTransport, self.inner).close()
 
 
 class FirstTokenTimeout(TimeoutError):

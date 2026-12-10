@@ -3,8 +3,9 @@ small Basic-auth handler on ``127.0.0.1:<random port>``.
 
 Only ``x-access-token:<token>`` (the form the plugin sends) is accepted; anything else gets a
 401 with ``WWW-Authenticate``. Every request is recorded (path, query, whether it carried
-valid auth). ``slow`` delays every response; ``status_override`` answers every request with
-that status and ``override_body`` (a ``remote:``-style message, like GitHub's).
+valid auth). ``slow`` delays every response; ``status_override`` answers every request (the
+first ``overrides`` when set) with that status and ``override_body`` (a ``remote:``-style
+message, like GitHub's).
 """
 
 from __future__ import annotations
@@ -60,10 +61,12 @@ class Request:
 class GitServer:
     root: Path
     token: str | None = TOKEN
+    public: set[str] = field(default_factory=set)  # owner/name served without a token
     requests: list[Request] = field(default_factory=list)
     slow: float = 0.0
     status_override: int | None = None
     override_body: str = ""
+    overrides: int | None = None
     httpd: ThreadingHTTPServer | None = None
 
     @property
@@ -118,13 +121,15 @@ def _handler(server: GitServer):
             body = _read_body(self) if self.command == "POST" else b""
             if server.slow:
                 time.sleep(server.slow)
-            if server.status_override is not None:
+            if server.status_override is not None and server.overrides != 0:
+                if server.overrides is not None:
+                    server.overrides -= 1
                 self.send_response(server.status_override)
                 self.send_header("Content-Type", "text/plain")
                 self.end_headers()
                 self.wfile.write(server.override_body.encode())
                 return
-            if not authed:
+            if not authed and not any(parts.path.startswith(f"/{name}") for name in server.public):
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Basic realm="test"')
                 self.end_headers()
@@ -185,6 +190,7 @@ def make_repo(
     git("config", "core.symlinks", "true", cwd=src)
     git("init", "-q", "--bare", "-b", "main", str(root / f"{full_name}.git"))
     git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=root / f"{full_name}.git")
+    git("config", "uploadpack.allowFilter", "true", cwd=root / f"{full_name}.git")
     content = {"README.md": "# widgets\nthere is a needle here\n", "src/app.py": "print('hello')\n", **(files or {})}
     if symlinks:
         os.symlink("/etc/passwd", src / "passwd-link")

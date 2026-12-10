@@ -1,6 +1,8 @@
 """Plugin hooks: the specs a plugin may implement, and the ``PluginContext`` every hook gets.
 
 A plugin is any object with ``@hookimpl`` methods named after the specs below; no base class.
+A plugin with a ``workflow.yaml`` section names its model (a ``core.config.Section``) in a
+``config_model`` class attribute.
 ``pluggy`` checks them against the specs at startup. An implementation may take any subset of a
 spec's arguments; all hooks are optional. Per-run values reach tools as ``runtime.context``.
 """
@@ -69,7 +71,9 @@ class PluginContext:
     code under test reads.
     """
 
-    settings: Any
+    # Every setting (``backend.config.Settings``), with a field per loaded plugin's section: a
+    # plugin reads its own as ``context.settings.<plugin name>``.
+    settings: Any = field(compare=False)  # a Pydantic model with lists: not hashable
     memory: Any
     store: DocStore | None = None
     # The agent's name, e.g. for an A2A agent card.
@@ -78,7 +82,7 @@ class PluginContext:
     caller: Callable[[], Caller] | None = None
     # The app's OpenTelemetry instruments (``backend/platform/telemetry.py``).
     telemetry: Any = None
-    # An httpx transport class that retries with backoff (``backend/platform/resilience.py``).
+    # Wraps an httpx transport in one that retries with backoff (``backend/platform/resilience.py``).
     retry_transport: Any = None
     # ``FilesystemBackend`` that refuses every write, for read-only agent filesystem routes.
     read_only_backend: type[BackendProtocol] | None = None
@@ -143,7 +147,7 @@ def app_router(context: PluginContext) -> APIRouter | None:
 @hookspec
 def app_credential_resolvers(context: PluginContext) -> dict[str, CredentialResolver]:
     """Credential resolvers by name. They join the chain at their place in
-    ``CREDENTIAL_RESOLVERS``, or after the built-ins when not listed there."""
+    ``credentials.resolvers`` (workflow.yaml), or after the built-ins when not listed there."""
 
 
 @hookspec

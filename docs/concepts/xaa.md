@@ -54,30 +54,42 @@ XAA it is the customer's own. DataRobot's Global MCP takes a DataRobot token, no
 
 ## Settings
 
-The names follow the MCP server's `MCP_XAA_*`.
+The exchange settings are in [workflow.yaml](../reference/workflow-yaml.md); the key and
+the identity settings are env vars.
 
-| Env var | Purpose |
+```yaml
+xaa:
+  trusted_issuer: ${OKTA_ISSUER}       # required for any XAA
+  exchange_audience: ${OKTA_CUSTOM_AS} # with token_url: this agent's own flow, for its card
+  token_url: ${OKTA_CUSTOM_AS}/v1/token
+  token_audience: api://my-agent
+  scopes: [read_data]
+  claim_validation: true
+  token_exchange_impl: okta_sdk
+```
+
+| Setting | Purpose |
 |---|---|
-| `XAA_TRUSTED_ISSUER` | Org authorization server. The only one the agent sends a user's token to; required for outbound XAA |
-| `XAA_EXCHANGE_AUDIENCE` | Custom authorization server, the ID-JAG's audience |
-| `XAA_TOKEN_URL` | Custom authorization server's token endpoint |
-| `XAA_TOKEN_AUDIENCE` | What callers' tokens are issued for |
-| `XAA_SCOPES` | Comma list, default `read_data` |
-| `XAA_TOKEN_ENDPOINT_AUTH_METHOD` | Only `private_key_jwt` |
-| `XAA_CLAIM_VALIDATION` | `true` turns the audience check on |
+| `xaa.trusted_issuer` | Org authorization server. The only one the agent sends a user's token to; required for outbound XAA |
+| `xaa.exchange_audience` | Custom authorization server, the ID-JAG's audience |
+| `xaa.token_url` | Custom authorization server's token endpoint |
+| `xaa.token_audience` | What callers' tokens are issued for |
+| `xaa.scopes` | Default `[read_data]` |
+| `xaa.token_endpoint_auth_method` | Only `private_key_jwt` |
+| `xaa.claim_validation` | `true` turns the audience check on |
+| `xaa.token_exchange_impl` | `okta_sdk` (default) or `http` |
+| `a2a.agents.<name>.auth: xaa` | XAA for one remote agent |
+| `mcp.servers.<name>.auth: xaa` | XAA for one MCP server |
+| `mcp.servers.<name>.xaa` | Pinned settings instead of the server's metadata |
+| `mcp.servers.<name>.forward_inbound_headers` | Also send that server the caller's `x-datarobot-*` headers |
 | `A2A_EXTERNAL_ID` | External identity extension on the card |
 | `A2A_PUBLIC_URL` | The card's URL |
 | `A2A_PUBLIC_CARD`, `A2A_PUBLIC_CARD_SKILLS` | The redacted card for callers without identity: [a2a plugin](../../plugins/a2a/README.md#server) |
-| `A2A_AGENTS[].auth = "xaa"` | XAA for one remote agent |
-| `MCP_XAA_SERVERS` | XAA for these MCP servers |
-| `MCP_XAA_*` | Pinned settings instead of the server's metadata |
-| `MCP_FORWARD_INBOUND_HEADERS` | Also send those servers the caller's `x-datarobot-*` headers |
 | `IDP_AGENT_ID`, `IDP_AGENT_PRIVATE_KEY_JWK` | The agent's Okta workload principal and RSA key (JWK, base64 or JSON) |
-| `XAA_TOKEN_EXCHANGE_IMPL` | `okta_sdk` (default) or `http` |
 | `SESSION_SECRET_KEY` | Encrypts the stored tokens. `dr dotenv setup` generates it |
 
-The first three `XAA_*` (and `MCP_XAA_*`) go together: all or none. `XAA_TRUSTED_ISSUER` alone is
-fine: an agent that only calls out needs it, not a card.
+`exchange_audience` and `token_url` go together: both or neither. `trusted_issuer` alone is fine:
+an agent that only calls out needs it, not a card.
 
 ## Who has an IdP token
 
@@ -91,7 +103,7 @@ or `mcp`.
 
 ## The card
 
-With `XAA_*` set, the A2A card publishes the token endpoint and scopes in
+With `xaa.exchange_audience` and `xaa.token_url` set, the A2A card publishes the token endpoint and scopes in
 `securitySchemes.oauth2`, and the rest in an extension:
 
 ```json
@@ -110,7 +122,7 @@ With `XAA_*` set, the A2A card publishes the token endpoint and scopes in
 }
 ```
 
-- Without `XAA_*`: `securitySchemes.bearerAuth` (a DataRobot API token) instead.
+- Without them: `securitySchemes.bearerAuth` (a DataRobot API token) instead.
 - Deployed: `urn:datarobot:agent:identity:internal` with `workload_id`.
 - `A2A_EXTERNAL_ID`: `urn:datarobot:agent:identity:external` with `id`.
 - The extension carries `"required": false`, the A2A default.
@@ -135,7 +147,7 @@ sequenceDiagram
   GW->>AC: X-DataRobot-External-Access-Token
   alt no IdP token
     AC->>API: pass, a DataRobot API token
-  else aud has XAA_TOKEN_AUDIENCE
+  else aud has xaa.token_audience
     AC->>API: pass
   else another aud
     AC-->>C: 401
@@ -150,8 +162,7 @@ Request tokens exist only while their request does. A run can need them later: a
 over A2A with the user's IdP token, paused, then approved from the browser, which sends none.
 So the API server keeps them with the thread, encrypted, in the Agent State Service (the Memory
 Service; in-process locally) when it starts the run. The runner that picks the run up, on any
-replica, reads them from there. This is the proposal in the
-[design doc](https://datarobot.atlassian.net/wiki/spaces/ALIFE/pages/8313405459/PBMP-8228+Long-running+agents+design+doc#User-credentials).
+replica, reads them from there.
 
 ```mermaid
 %%{init: {"themeCSS": "rect.actor[name=API], rect.actor[name=R] { fill: rgba(59,130,246,0.25); stroke: #1d4ed8; } rect.actor[name=DS] { fill: rgba(34,197,94,0.25); stroke: #15803d; } rect.actor[name=U], rect.actor[name=OKTA], rect.actor[name=T] { fill: rgba(245,158,11,0.25); stroke: #b45309; }"}}%%
@@ -187,7 +198,7 @@ sequenceDiagram
   scopes from that target's card or metadata, and a run finds its targets as it goes. So the
   exchange happens at each call.
 - What is stored: every token `ForwardedHeaders` serves, that is the IdP token and the providers
-  in `CREDENTIAL_HEADER_PROVIDERS`. One document per user and thread, namespace `request_tokens`.
+  in `credentials.header_providers`. One document per user and thread, namespace `request_tokens`.
 - Encryption: AES-GCM with a key derived from `SESSION_SECRET_KEY` (HKDF-SHA256, info
   `run-token-encryption`), separate from the cookie and signing keys. The user scope, thread id
   and provider are the associated data, so a ciphertext copied elsewhere doesn't decrypt.
@@ -260,14 +271,14 @@ sequenceDiagram
 ```
 
 - The settings come from the server's protected resource metadata
-  ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)). `MCP_XAA_*` set: no metadata fetch.
+  ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)). The server's `xaa` set: no metadata fetch.
 - The scopes are `scopes_supported`: what the exchange and the tools need. The block's own
   `token_request.scopes` alone gives a token that opens no tool.
 - The metadata is read on the first run that needs it, then kept. A failed read leaves the server
   out of the runs in the next 60 s, with a warning; the run after that reads again.
 - The metadata read, both exchange steps (`http` and `okta_sdk`), the MCP tool listing and the
   first-use A2A card and registry fetches retry transient errors (connect errors, timeouts, 429, 502 to 504) with the app's `RetryTransport`.
-  A2A messages and MCP tool calls don't: a repeated call could do the work twice.
+  A2A messages and MCP tool calls retry connect errors only: a repeated call could do the work twice.
 - With no IdP token, the run pauses with `credential_required` before the model sees any tool,
   as for A2A. Answered without a token, or after a failed listing, that server has no tools for
   the run.
@@ -304,7 +315,7 @@ An expired IdP token counts as none: the chain skips it, and the run pauses for 
 exchange also refuses a token more than 30 s past its `exp` (`SubjectTokenExpired`), without
 calling Okta.
 
-| `XAA_TOKEN_EXCHANGE_IMPL` | Sends | Step 2 endpoint |
+| `xaa.token_exchange_impl` | Sends | Step 2 endpoint |
 |---|---|---|
 | `okta_sdk` (default) | okta-client-python `CrossAppAccessFlow` | Found by discovery on the exchange audience |
 | `http` | Two form posts | `tokenUrl` from the card or metadata |

@@ -1,5 +1,6 @@
 """The XAA exchange (``core.xaa``): settings, the agent key, the
-caller's token, and both exchange implementations against a fake Okta."""
+caller's token, and both exchange implementations against a fake Okta. With the a2a tests: it
+needs pyjwt and okta-client-python, which the a2a extra installs."""
 
 from __future__ import annotations
 
@@ -11,7 +12,9 @@ from urllib.parse import parse_qsl
 import httpx
 import jwt
 import pytest
+from pydantic import ValidationError
 
+from core.config import XAAConfig, XAATarget
 from core.credentials import EXTERNAL_HEADER
 from core.xaa import (
     AgentKey,
@@ -24,68 +27,86 @@ from core.xaa import (
     parse_jwk,
     step1_payload,
 )
+from tests.conftest import env_settings, fake_settings
 from tests.fakes.idp import (
+    AGENT_KEY,
     CUSTOM_AS,
     ISSUER,
     JWK,
     PARAMS,
     PRINCIPAL,
+    XAA_SECTION,
     FakeIdP,
     assertion_claims,
     use_agent_key,
     user_token,
 )
 
-XAA_ENV = {
-    "XAA_TRUSTED_ISSUER": ISSUER,
-    "XAA_EXCHANGE_AUDIENCE": CUSTOM_AS,
-    "XAA_TOKEN_URL": f"{CUSTOM_AS}/v1/token",
-    "XAA_TOKEN_AUDIENCE": "https://agent.test/aud",
-    "XAA_SCOPES": "read_data,dr.impersonation",
-}
+XAA = XAAConfig(
+    trusted_issuer=ISSUER,
+    exchange_audience=CUSTOM_AS,
+    token_url=f"{CUSTOM_AS}/v1/token",
+    token_audience="https://agent.test/aud",
+    scopes=["read_data", "dr.impersonation"],
+)
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    for name in (
-        *XAA_ENV,
-        "IDP_AGENT_ID",
-        "IDP_AGENT_PRIVATE_KEY_JWK",
-        "XAA_TOKEN_EXCHANGE_IMPL",
-    ):
+    for name in ("IDP_AGENT_ID", "IDP_AGENT_PRIVATE_KEY_JWK"):
         monkeypatch.delenv(name, raising=False)
 
 
 # ── settings ──
-def test_flow_params_from_env(monkeypatch):
-    assert FlowParams.from_env("XAA_") is None
-    for name, value in XAA_ENV.items():
-        monkeypatch.setenv(name, value)
-    assert FlowParams.from_env("XAA_") == PARAMS
-    monkeypatch.delenv("XAA_SCOPES")
-    defaulted = FlowParams.from_env("XAA_")
-    assert defaulted and defaulted.scopes == ["read_data"]
-    monkeypatch.setenv("XAA_TOKEN_ENDPOINT_AUTH_METHOD", "client_secret_basic")
-    with pytest.raises(ValueError, match="only private_key_jwt"):
-        FlowParams.from_env("XAA_")
-    monkeypatch.delenv("XAA_TOKEN_ENDPOINT_AUTH_METHOD")
-    monkeypatch.delenv("XAA_TOKEN_URL")
-    with pytest.raises(ValueError, match="XAA_TOKEN_URL"):
-        FlowParams.from_env("XAA_")
+def test_flow_params_from_config():
+    assert FlowParams.from_config(None) is None
+    assert FlowParams.from_config(XAA) == PARAMS
+    assert FlowParams.from_config(XAAConfig(trusted_issuer=ISSUER)) is None  # outbound only: no card
+    assert XAAConfig(trusted_issuer=ISSUER, exchange_audience=CUSTOM_AS, token_url="u").scopes == ["read_data"]
 
 
-def test_agent_key_from_env(monkeypatch):
+def test_xaa_section_is_validated():
+    with pytest.raises(ValidationError, match="only private_key_jwt|private_key_jwt"):
+        XAAConfig(trusted_issuer=ISSUER, token_endpoint_auth_method="client_secret_basic")
+    with pytest.raises(ValidationError, match="exchange_audience and token_url together"):
+        XAAConfig(trusted_issuer=ISSUER, exchange_audience=CUSTOM_AS)
+    with pytest.raises(ValidationError, match="claim_validation needs token_audience"):
+        XAAConfig(trusted_issuer=ISSUER, claim_validation=True)
+    with pytest.raises(ValidationError, match="okta_sdk"):
+        XAAConfig(trusted_issuer=ISSUER, token_exchange_impl="curl")
+
+
+def test_flow_params_for_target():
+    target = XAATarget(token_url="https://mcp.test/token", token_audience="api://mcp", scopes=["read"])
+    params = FlowParams.for_target(XAA, target)
+    assert (params.trusted_issuer, params.exchange_audience) == (ISSUER, CUSTOM_AS)
+    assert (params.token_url, params.target_audience, params.scopes) == (
+        "https://mcp.test/token",
+        "api://mcp",
+        ["read"],
+    )
+    other = XAATarget(exchange_audience="https://other-as.test", token_url="u")
+    assert FlowParams.for_target(XAA, other).exchange_audience == "https://other-as.test"
+    with pytest.raises(ValueError, match="exchange_audience"):
+        FlowParams.for_target(XAAConfig(trusted_issuer=ISSUER), XAATarget(token_url="u"))
+
+
+def test_agent_key_from_config():
     with pytest.raises(ValueError, match="IDP_AGENT_ID and IDP_AGENT_PRIVATE_KEY_JWK"):
-        AgentKey.from_env()
-    use_agent_key(monkeypatch)
-    key = AgentKey.from_env()
+        AgentKey.from_config(fake_settings(xaa=XAA.model_dump()))
+    key = AgentKey.from_config(fake_settings(**AGENT_KEY, xaa=XAA.model_dump()))
     assert key.principal_id == PRINCIPAL and key.jwk == JWK
+    assert (key.issuer, key.impl) == (ISSUER, "okta_sdk")
+    assert AgentKey.from_config(fake_settings(**AGENT_KEY, xaa=XAA_SECTION)).impl == "http"
     assert "kid" not in repr(key) and JWK["d"] not in repr(key)
+    with pytest.raises(ValueError, match="xaa section"):
+        AgentKey.from_config(fake_settings(**AGENT_KEY))
+
+
+def test_agent_key_from_env_strips_a_secret_file_newline(monkeypatch):
+    use_agent_key(monkeypatch)
     monkeypatch.setenv("IDP_AGENT_ID", f"  {PRINCIPAL}\n")  # as read from a secret file
-    assert AgentKey.from_env().principal_id == PRINCIPAL
-    monkeypatch.setenv("IDP_AGENT_ID", " ")
-    with pytest.raises(ValueError, match="IDP_AGENT_ID"):
-        AgentKey.from_env()
+    assert AgentKey.from_config(env_settings(xaa=XAA.model_dump())).principal_id == PRINCIPAL
 
 
 def test_parse_jwk():
@@ -179,22 +200,12 @@ async def test_exchange_refuses_another_issuer():
     """A card or metadata naming another org AS gets nothing: the caller's token isn't sent."""
     idp = FakeIdP()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=idp.app())) as client:
-        with pytest.raises(XAAError, match="is not XAA_TRUSTED_ISSUER"):
+        with pytest.raises(XAAError, match="is not xaa.trusted_issuer"):
             await exchange(PARAMS, "user-tok", AgentKey(PRINCIPAL, JWK, "http", "https://other.test"), client)
     assert idp.posts == []
 
 
-def test_trusted_issuer_alone_is_not_a_card(monkeypatch):
-    monkeypatch.setenv("XAA_TRUSTED_ISSUER", ISSUER)
-    assert FlowParams.from_env("XAA_") is None
-    monkeypatch.delenv("XAA_TRUSTED_ISSUER")
-    use_agent_key(monkeypatch)
-    monkeypatch.delenv("XAA_TRUSTED_ISSUER")
-    with pytest.raises(ValueError, match="XAA_TRUSTED_ISSUER"):
-        AgentKey.from_env()
-
-
-# ── the okta_sdk exchange (XAA_TOKEN_EXCHANGE_IMPL default) ──
+# ── the okta_sdk exchange (the default xaa.token_exchange_impl) ──
 class FakeOktaNetwork:
     """okta-client-python's ``NetworkInterface``: discovery and token endpoints of the org and
     custom authorization servers (``tests.fakes.idp``), recording each request."""
@@ -288,16 +299,6 @@ async def test_okta_sdk_exchange_goes_through_the_client_and_its_retries():
         token = await exchange(PARAMS, "user-tok", AgentKey(PRINCIPAL, JWK, issuer=ISSUER), client)
     assert token == "final-from-sdk" and statuses == [503]
     assert [url for url, _ in fake.posts()] == [f"{ISSUER}/oauth2/v1/token", PARAMS.token_url]
-
-
-def test_exchange_impl_from_env(monkeypatch):
-    use_agent_key(monkeypatch, impl="")
-    assert AgentKey.from_env().impl == "okta_sdk"
-    monkeypatch.setenv("XAA_TOKEN_EXCHANGE_IMPL", "HTTP")
-    assert AgentKey.from_env().impl == "http"
-    monkeypatch.setenv("XAA_TOKEN_EXCHANGE_IMPL", "curl")
-    with pytest.raises(ValueError, match="okta_sdk, http"):
-        AgentKey.from_env()
 
 
 async def test_run_tokens_reuse_an_exchanged_token_for_at_most_max_age():

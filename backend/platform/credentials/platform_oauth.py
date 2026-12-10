@@ -21,7 +21,17 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, override
 
-from core.credentials import EXPIRY_MARGIN, Credential, CredentialNeeded, CredentialSpec, ResolveContext, cache_seconds
+import httpx
+
+from core.credentials import (
+    DEFAULT_CACHE_SECONDS,
+    EXPIRY_MARGIN,
+    Credential,
+    CredentialNeeded,
+    CredentialSpec,
+    ResolveContext,
+)
+from core.proxies import RetryTransportFactory, transports
 from core.storage import DocStore
 
 if TYPE_CHECKING:
@@ -49,13 +59,13 @@ class PlatformOAuth:
         providers: Mapping[str, str],
         store: DocStore,
         *,
-        max_age: float | None = None,
+        max_age: float = DEFAULT_CACHE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.component = component
         self.providers = dict(providers)  # provider name -> platform provider id
         self.store = store
-        self.max_age = cache_seconds() if max_age is None else max_age
+        self.max_age = max_age
         self._clock = clock
         # Per process, keyed by (user scope, provider, provider id): (authorization id, token,
         # monotonic deadline: max_age after the fetch, or EXPIRY_MARGIN before expiry if earlier).
@@ -169,7 +179,21 @@ class PlatformOAuth:
             await close()
 
 
-def oauth_component(provider_ids: list[str], endpoint: str, api_token: str) -> Any:
+def oauth_component(
+    provider_ids: list[str],
+    endpoint: str,
+    api_token: str,
+    *,
+    retry_transport: RetryTransportFactory | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> Any:
+    """``AsyncOAuth`` over a client whose transport ``retry_transport`` wraps, with the SDK's own client's
+    Bearer header and redirects but not its User-Agent. ``transport`` is for tests."""
     from datarobot.auth.datarobot.oauth import AsyncOAuth
 
-    return AsyncOAuth(provider_ids, datarobot_endpoint=endpoint, datarobot_api_token=api_token)
+    http = httpx.AsyncClient(
+        **transports(retry_transport, test_transport=transport),
+        headers={"Authorization": f"Bearer {api_token}"},
+        follow_redirects=True,
+    )
+    return AsyncOAuth(provider_ids, datarobot_endpoint=endpoint, datarobot_api_token=api_token, http_client=http)

@@ -70,6 +70,14 @@ async def test_declined_or_cancelled_is_an_error_with_no_second_prompt(rig, stat
     assert rig.github.calls == 0
 
 
+async def test_the_tool_retries_a_503(rig):
+    await rig.connect()
+    rig.github.unavailable = 1
+    rig.gateway.script(REPOS_CALL, ok("Done."))
+    (message,) = tool_messages(await rig.run("t0", "list my repos"))
+    assert "octocat/agent-demo" in message["content"] and rig.github.calls == 2
+
+
 async def connected_and_used(rig) -> str:
     await rig.connect()
     rig.gateway.script(REPOS_CALL, ok("Done."))

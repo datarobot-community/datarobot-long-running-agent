@@ -40,7 +40,7 @@ Start in `agent/`. Your agent lives in a few files there:
 | Subagents | `agent/subagents/<name>.py` |
 | Which plugins are on | The `PLUGINS` env var (see [Write a plugin](docs/guides/plugins.md)) |
 | The chat UI | `frontend/src/App.tsx` |
-| Settings | `.env` locally, `.datarobot.yaml` deployed |
+| Settings | `workflow.yaml`, with env over it: `.env` locally, `.datarobot.yaml` deployed ([Configuration](docs/reference/configuration.md)) |
 
 The agent calls the DataRobot LLM Gateway by default. To use your own LLM instead (a custom
 model or NIM served by a DataRobot workload), answer "A DataRobot workload" in `dr start`, or set

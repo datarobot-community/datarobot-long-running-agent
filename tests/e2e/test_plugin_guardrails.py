@@ -1,4 +1,4 @@
-"""The guardrails plugin end to end, with the shipped ``moderation_config.yaml``. Skipped unless
+"""The guardrails plugin end to end, with the guards in ``workflow.yaml``. Skipped unless
 ``E2E_GUARDRAILS=1``: the backend lists guardrails in ``PLUGINS``."""
 
 from __future__ import annotations

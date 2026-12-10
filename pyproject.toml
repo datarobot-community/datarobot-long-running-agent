@@ -2,31 +2,38 @@
 name = "agent-app"
 version = "0.1.0"
 description = "Long-Running Agent on DataRobot (Workload API + Agentic Memory Service)"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "ag-ui-langgraph>=0.0.47",
     "cryptography>=44",
     "datarobot[application-utils]>=3.19.0",
     "deepagents>=0.7.23",
     "fastapi>=0.143.0",
-    "httpx>=0.28.1",
+    "httpx>=0.28.1,<0.29",  # core/proxies.py imports the private httpx._utils.get_environment_proxies
     "langchain-openai>=1.7.0",
     "opentelemetry-exporter-otlp-proto-http>=1.45.1",
     "opentelemetry-instrumentation-fastapi>=0.66b1",
     "opentelemetry-instrumentation-logging>=0.66b1",
     "opentelemetry-sdk>=1.45.1",
     "pluggy>=1.6.0",
+    "tenacity>=9.1.4",
     "uvicorn[standard]>=0.54.0",
     "jsonschema>=4.26.0",
     "referencing>=0.37.0",
+    "datarobot-opentelemetry>=0.4.1",
 ]
 
 [project.optional-dependencies]
+# One per plugin, named after it, empty when it needs nothing beyond the base: `uv sync --extra <plugin>`
+# for each plugin in PLUGINS installs what they use.
 a2a = ["a2a-sdk[http-server]>=1.2.3,<2", "okta-client-python>=0.2.0,<0.3", "pyjwt[crypto]>=2.10,<3"]
-guardrails = ["datarobot-moderations[agui]>=11.3.8,<11.4"]
+git_repos = []
+guardrails = ["datarobot-moderations[agui]>=11.5.3,<11.6"]
 jdbc = ["duckdb>=1.5.6", "sqlglot>=30.24.0"]
 mcp = ["langchain-mcp-adapters>=0.3.2,<0.4", "okta-client-python>=0.2.0,<0.3", "pyjwt[crypto]>=2.10,<3"]
 mem0 = ["mem0ai>=2.0"]
+oauth = []
+run_limits = []
 
 [dependency-groups]
 dev = [
@@ -51,8 +58,11 @@ packages = ["core", "backend", "plugins", "agent", "examples"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 # evaluations/ has its own project and tests.
-testpaths = ["tests/backend", "tests/plugins"]
+# tests/agent/: tests of the agent's own code (agent/), none in the template.
+testpaths = ["tests/backend", "tests/plugins", "tests/agent"]
 cache_dir = ".cache/pytest"
+# A test running this long dumps every thread's stack, so a hung run shows where.
+faulthandler_timeout = 300
 
 [tool.coverage.run]
 # Measure the code, not the tests (`pytest --cov`). One repo-root source keeps coverage.xml's file
@@ -64,7 +74,7 @@ omit = [".venv/*", "tests/*", "scripts/*", "infra/*", "evaluations/*", "frontend
 # Pinned here so a global ruff config doesn't change what `task lint` and `task format` do.
 # 120 columns: the width the code was written to.
 line-length = 120
-target-version = "py312"
+target-version = "py314"
 extend-exclude = ["frontend", "evaluations"]
 cache-dir = ".cache/ruff"
 

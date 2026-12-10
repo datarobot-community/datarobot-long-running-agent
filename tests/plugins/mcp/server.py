@@ -56,7 +56,7 @@ def closed_port_url() -> str:
 
 
 @pytest.fixture(scope="session")
-def _stub_server():
+def stub_server_session():
     stub.recorder.secret = SECRET
     server = StubServer().start()
     yield server
@@ -64,8 +64,8 @@ def _stub_server():
 
 
 @pytest.fixture
-def stub_server(_stub_server):
-    _stub_server.recorder.reset()
-    _stub_server.recorder.secret = SECRET
-    yield _stub_server
-    _stub_server.recorder.reset()
+def stub_server(stub_server_session):
+    stub_server_session.recorder.reset()
+    stub_server_session.recorder.secret = SECRET
+    yield stub_server_session
+    stub_server_session.recorder.reset()

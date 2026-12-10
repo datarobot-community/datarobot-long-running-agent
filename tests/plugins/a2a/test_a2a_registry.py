@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from backend.platform.doc_store import MemoryDocStore
+from plugins.a2a.config import Config
 from plugins.a2a.registry import Registry, RegistryError, RegistrySettings
 
 KEY = ("workload_id", "wl-1")
@@ -164,25 +165,28 @@ def test_background_refresh_backs_off_with_jitter():
 
 
 def test_settings(monkeypatch):
-    settings = RegistrySettings.from_env("https://app.test/api/v2", "tok")
+    for name in ("DR_WORKLOAD_EXTERNAL_URL_HOST", "DR_WORKLOAD_EXTERNAL_URL_PREFIX"):
+        monkeypatch.delenv(name, raising=False)
+    settings = RegistrySettings.from_config(Config(), "https://app.test/api/v2", "tok")
     assert (settings.url, settings.hard_ttl, settings.soft_ttl) == ("https://app.test/api/v2/agentCards/", 86400, 86400)
-    monkeypatch.setenv("AGENT_CARD_REGISTRY_SOURCE", "prefer_enclave")
+    enclave = Config(registry_source="prefer_enclave", registry_path="/discovery/agentCards/")
+    assert RegistrySettings.from_config(enclave, "https://app.test/api/v2", "tok").url == (
+        "https://app.test/api/v2/discovery/agentCards/"
+    )  # not in an Enclave
     monkeypatch.setenv("DR_WORKLOAD_EXTERNAL_URL_HOST", "enclave.test")
     monkeypatch.setenv("DR_WORKLOAD_EXTERNAL_URL_PREFIX", "/wl/1")
-    monkeypatch.setenv("AGENT_CARD_REGISTRY_PATH", "/discovery/agentCards/")
-    assert (
-        RegistrySettings.from_env("https://app.test/api/v2", "tok").url
-        == "https://enclave.test/api/v2/discovery/agentCards/"
+    assert RegistrySettings.from_config(enclave, "https://app.test/api/v2", "tok").url == (
+        "https://enclave.test/api/v2/discovery/agentCards/"
     )
-    for name, value in [
-        ("AGENT_CARD_REGISTRY_PATH", "/api/v2/agentCards/"),
-        ("AGENT_CARD_REGISTRY_SOFT_CACHE_TTL", "999999"),
-        ("AGENT_CARD_REGISTRY_SOURCE", "hub"),
+    off = RegistrySettings.from_config(Config(registry_cache_ttl=0), "https://app.test/api/v2", "tok")
+    assert (off.hard_ttl, off.soft_ttl, off.timeout) == (0, 0, 30)
+    for key, value in [
+        ("registry_path", "/api/v2/agentCards/"),
+        ("registry_soft_cache_ttl", 999999),
+        ("registry_source", "hub"),
     ]:
-        with monkeypatch.context() as m:
-            m.setenv(name, value)
-            with pytest.raises(ValueError, match=name):
-                RegistrySettings.from_env("https://app.test/api/v2", "tok")
+        with pytest.raises(ValueError, match=key):
+            Config.model_validate({key: value})
 
 
 async def test_background_refresh_runs_while_the_app_is_up(dr, client, monkeypatch):

@@ -37,7 +37,7 @@ Turn these on for unattended or long runs:
 | Stop a run that goes wrong: ceilings on tokens, model calls, tool calls, active time, subagent fan-out and pauses | `run_limits` in `PLUGINS` | [Run limits](../../plugins/run_limits/README.md) |
 | Never act as the app when a user's own credential is missing | `STRICT_IDENTITY=true` | [Strict identity](../guides/credentials.md#strict-identity) |
 | Refuse to resume a run under a changed agent | `RUN_VERSION_MISMATCH=refuse` | [Agent version](agent-version.md) |
-| Check tool results before the model reads them, and withhold them when moderation is down | `guardrails` in `PLUGINS`, with `MODERATION_TOOL_CONFIG` (and `timeout_action: block`) | [Guardrails](../../plugins/guardrails/README.md#tool-stage) |
+| Check tool results before the model reads them, and withhold them when moderation is down | `guardrails` in `PLUGINS`, with `guardrails.tool_moderation` (and `timeout_action: block`) | [Guardrails](../../plugins/guardrails/README.md#tool-stage) |
 
 With these off, the template adds no middleware and no Memory Service calls for them.
 [Replay safety](replay-safety.md) is always on: idempotency keys, and an ask before re-running a
@@ -51,7 +51,7 @@ The template is one workload serving requests. These need something outside it:
   run whose process died. A killed run reads `stale` until someone resumes it.
 - **Wake-ups and timers.** A run can't schedule its own resume, and a paused run that nobody
   answers stays paused.
-- **Cost budgets.** `RUN_LIMITS` counts tokens and calls in one run. Money, budgets across a
+- **Cost budgets.** The `run_limits` plugin counts tokens and calls in one run. Money, budgets across a
   tree of runs and agents, and refusing to run when metering is down need platform metering.
 - **Unattended identity.** Acting for a user who isn't present, delegated or task-scoped
   grants, and revoking them. Cancelling a run or disconnecting a provider revokes nothing

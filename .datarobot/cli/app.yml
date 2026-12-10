@@ -30,7 +30,7 @@ root:
     multiple: true
     help: >
       Which plugins do you want on (docs/guides/plugins.md)? Space toggles one.
-      OAuth, MCP, JDBC and Git repos also need their settings in .env (each plugin's README).
+      OAuth also needs its section in workflow.yaml (plugins/oauth/README.md).
     options:
       - name: "OAuth: per-user connections to third-party services"
         value: oauth

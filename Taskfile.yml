@@ -1,7 +1,8 @@
 # https://taskfile.dev (Task v3). Run from the repo root: `task --list`.
-# dev, smoke and deploy load .env (`dr start` writes it, or copy .env.example); test and lint do not.
 # The Python project (pyproject.toml, uv.lock) is at the root: `uv sync` installs core/, backend/, plugins/, agent/ and examples/.
 version: '3'
+
+dotenv: ['.env']
 
 # tiktoken's encodings (the guardrails plugin's token_count guards), loaded by `task install`.
 env:
@@ -18,14 +19,22 @@ includes:
 
 tasks:
   start:
-    desc: Write .env (asks the questions in .datarobot/cli/), install dependencies and create the dev use case and memory space (infra:up:dev). `dr start` runs this
+    desc: Write .env (asks the questions in .datarobot/cli/), check the DataRobot API contract, install dependencies and create the dev use case and memory space (infra:up:dev). `dr start` runs this
     cmds:
       - dr dotenv setup --if-needed
       # setup skips an existing .env; this replaces an expired token in it from the dr login.
       - dr dotenv update
-      - task: install
-      - task: infra:up:dev
+      # Re-read .env: this process loaded it before the questions, and a child's dotenv never
+      # overrides inherited values. dr writes shell exports into .env, so those still win.
+      - set -a && . ./.env && set +a && task check:contract
+      - set -a && . ./.env && set +a && task install
+      - set -a && . ./.env && set +a && task infra:up:dev
       - echo 'Ready. Run `task dev` to develop locally, or `task deploy` to deploy with `dr workload up`.'
+
+  check:contract:
+    desc: Check that the DataRobot at DATAROBOT_ENDPOINT has the API this template needs (infra/contract.toml). `task start` runs it before install; every `pulumi up` of the stack runs it too
+    # --no-project: stdlib only, so it runs before `task install` without syncing the project.
+    cmds: ['uv run --no-project infra/contract.py']
 
   install:
     desc: Install backend (uv) and frontend (npm) dependencies
@@ -35,8 +44,10 @@ tasks:
       - task: install:frontend
 
   install:backend:
+    # Only the extras of the plugins in PLUGINS (from .env or the shell): run it again after changing PLUGINS.
+    # Parameter expansion, not tr or sed, so it runs in Task's own shell on Windows too.
     cmds:
-      - uv sync --all-extras
+      - uv sync ${PLUGINS:+--extra ${PLUGINS//,/ --extra }}
       - uv run python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 
   install:frontend:
@@ -48,9 +59,12 @@ tasks:
     deps: [dev:backend, dev:frontend, dev:build-studio]
 
   dev:backend:
-    dotenv: ['.env']
     # Restart on edits to core, the backend, the plugins, the agent and the examples, prompts and skills included.
     cmds: [uv run uvicorn backend.main:app --port 8765 --reload --reload-dir core --reload-dir backend --reload-dir plugins --reload-dir agent --reload-dir examples --reload-include '*.md']
+
+  config:
+    desc: Print the settings the app would run with and where each comes from (--all for defaults too)
+    cmds: ['uv run python -m backend.show_config {{.CLI_ARGS}}']
 
   dev:frontend:
     dir: frontend
@@ -58,7 +72,6 @@ tasks:
 
   dev:build-studio:
     # `dr build-studio` on DATAROBOT_USE_CASE_ID (needs dr 0.19.0+). Never fails `task dev`; DEV_BUILD_STUDIO=false turns it off.
-    dotenv: ['.env']
     cmds: [./scripts/dev-build-studio.sh]
 
   test:
@@ -69,11 +82,13 @@ tasks:
       - task: test:frontend
 
   test:backend:
-    cmds: ['uv run pytest -n auto {{.CLI_ARGS}}']
+    # Every plugin's extra, so every plugin's tests run. CI sets UV_NO_SYNC to test with fewer.
+    cmds: ['uv run --all-extras pytest -n auto {{.CLI_ARGS}}']
 
   test:infra:
     dir: infra
-    cmds: ['uv run --no-project --with pytest python -m pytest -q -p no:cacheprovider test_outputs_to_manifest.py test_outputs_to_dotenv.py {{.CLI_ARGS}}']
+    # tests/infra runs in the infra project, which has pulumi; confcutdir skips tests/conftest.py (backend fixtures).
+    cmds: ['uv run --with pytest python -m pytest -q -p no:cacheprovider --confcutdir=../tests/infra ../tests/infra {{.CLI_ARGS}}']
 
   test:frontend:
     dir: frontend
@@ -102,9 +117,8 @@ tasks:
     dir: frontend
     cmds: [npm run lint]
 
-  smoke:
-    desc: 'End-to-end tests against a running backend: task smoke [URL=...] [-- <pytest args>]'
-    dotenv: ['.env']
+  e2e:
+    desc: 'End-to-end tests against a running backend: task e2e [URL=...] [-- <pytest args>]'
     env:
       E2E_URL: '{{.URL | default "http://localhost:8765"}}'
     cmds:
@@ -122,7 +136,6 @@ tasks:
     internal: true
     desc: '`pulumi up` the stack {{.STACK}} (created if missing), without asking'
     dir: infra
-    dotenv: ['../.env']
     silent: true
     env:
       PULUMI_SKIP_UPDATE_CHECK: '1'
@@ -146,21 +159,21 @@ tasks:
         if ! printf '%s' "$stacks" | grep -Eq "\"name\": *\"([^\"]*/)?${stack}\""; then
           pulumi stack init "$stack" --no-select --non-interactive
         fi
-        pulumi up --yes --non-interactive --stack "$stack"
-        uv run --no-project python {{.WRITE}} --stack "$stack"
+        # INFRA_OUTPUTS picks the file __main__.py writes the outputs to.
+        INFRA_OUTPUTS={{.OUTPUTS}} pulumi up --yes --non-interactive --stack "$stack"
 
   infra:up:dev:
     aliases: [infra:up-dev, infra:deploy-dev]
     desc: 'The dev stack (INFRA_DEV_STACK, default dev): its use case and memory space, for local runs. Writes DATAROBOT_USE_CASE_ID and MEMORY_SPACE_ID to .env'
     cmds:
       - task: infra:apply
-        vars: { STACK: '${INFRA_DEV_STACK:-dev}', WRITE: outputs_to_dotenv.py }
+        vars: { STACK: '${INFRA_DEV_STACK:-dev}', OUTPUTS: dotenv }
 
   infra:up:prod:
     desc: 'The deployed stack (INFRA_STACK, default prod): its use case and memory space. Writes useCaseId and MEMORY_SPACE_ID into .datarobot.yaml'
     cmds:
       - task: infra:apply
-        vars: { STACK: '${INFRA_STACK:-prod}', WRITE: outputs_to_manifest.py }
+        vars: { STACK: '${INFRA_STACK:-prod}', OUTPUTS: manifest }
 
   infra:up:
     desc: Both stacks (infra:up:dev, then infra:up:prod)
@@ -168,17 +181,10 @@ tasks:
       - task: infra:up:dev
       - task: infra:up:prod
 
-  infra:env:
-    desc: Write the deployed stack's outputs into .datarobot.yaml, creating nothing (no stack, no change)
-    dir: infra
-    dotenv: ['../.env']
-    cmds: ['uv run --no-project python outputs_to_manifest.py --stack "${INFRA_STACK:-prod}"']
-
   infra:remove:
     internal: true
     desc: '`pulumi destroy` the stack {{.STACK}}, without asking'
     dir: infra
-    dotenv: ['../.env']
     env:
       PULUMI_SKIP_UPDATE_CHECK: '1'
     silent: true
@@ -212,8 +218,7 @@ tasks:
       - task: infra:down:prod
 
   deploy:
-    desc: '`pulumi up` the deployed stack (task infra:up:prod), then `dr workload up` (see docs/guides/deployment.md)'
-    dotenv: ['.env']
+    desc: '`pulumi up` the deployed stack (task infra:up:prod, which checks the DataRobot API contract), then `dr workload up` (see docs/guides/deployment.md)'
     env:
       DATAROBOT_CLI_FEATURE_WORKLOAD: 'true'
     cmds:
@@ -222,7 +227,6 @@ tasks:
 
   teardown:
     desc: 'Delete the workload with its artifact (`dr workload delete --purge`, which asks first), then the deployed stack (task infra:down:prod): task teardown [-- --yes]'
-    dotenv: ['.env']
     env:
       DATAROBOT_CLI_FEATURE_WORKLOAD: 'true'
     cmds:
@@ -234,10 +238,8 @@ tasks:
       - task: infra:down:prod
 
   deploy:plan:
-    desc: Show what `dr workload up` would change on the server, after `task infra:env`
-    dotenv: ['.env']
+    desc: Show what `dr workload up` would change on the server, with the stack outputs the last `task deploy` wrote
     env:
       DATAROBOT_CLI_FEATURE_WORKLOAD: 'true'
     cmds:
-      - task: infra:env
       - dr workload up --dry-run --diff

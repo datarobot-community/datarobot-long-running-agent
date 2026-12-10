@@ -1,9 +1,9 @@
-"""Cross-application access (XAA) for MCP servers listed in ``MCP_XAA_SERVERS``: each call's
+"""Cross-application access (XAA) for MCP servers with ``auth: xaa``: each call's
 ``Authorization`` is the caller's IdP token exchanged (``core.xaa``) for one scoped to the server.
-With ``MCP_FORWARD_INBOUND_HEADERS`` it also carries the caller's ``x-datarobot-*`` request headers
+With ``forward_inbound_headers`` it also carries the caller's ``x-datarobot-*`` request headers
 (``inbound_headers``), as v1's ``forward_inbound_headers`` does.
 
-The exchange settings are ``MCP_XAA_*`` when set, else the server's protected-resource metadata
+The exchange settings are the server's ``xaa`` when set, else its protected-resource metadata
 (RFC 9728, ``<server>/.well-known/oauth-protected-resource``, ``/mcp`` dropped), fetched on first
 use and kept (``lazy_params``): its ``cross_application_access`` block plus ``scopes_supported`` as
 the scopes.
@@ -41,7 +41,9 @@ def metadata_url(server_url: str) -> str:
 
 def params_from_metadata(doc: dict[str, Any]) -> FlowParams:
     if not (block := doc.get(METADATA_KEY)):
-        raise ValueError(f"The MCP server's metadata has no {METADATA_KEY!r} block; set MCP_XAA_* instead")
+        raise ValueError(
+            f"The MCP server's metadata has no {METADATA_KEY!r} block; set the server's xaa in workflow.yaml instead"
+        )
     if missing := [k for k in ("token_exchange", "token_request") if k not in block]:
         raise ValueError(f"The MCP server's {METADATA_KEY!r} block is missing {', '.join(missing)}")
     exchange_, request = block["token_exchange"], block["token_request"]
