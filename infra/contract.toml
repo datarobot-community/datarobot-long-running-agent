@@ -79,6 +79,12 @@ plugin = "mem0"
 name = "Use cases"
 path = "useCases/?limit=1"
 
+# Pulumi creates the oauth plugin's OAuth providers (infra/__main__.py).
+[[route]]
+name = "OAuth providers"
+path = "externalOAuth/providers/"
+plugin = "oauth"
+
 # Pulumi stores SESSION_SECRET_KEY as a credential for the workload (infra/__main__.py).
 [[route]]
 name = "Credentials"

@@ -147,6 +147,21 @@ async def test_answered_message_ids_and_shown(records):
     assert len(record["answered"]) == ANSWERED_KEPT and answered(record, "m39") and not answered(record, "m0")
 
 
+async def test_unclaim_gives_back_only_its_own_claim(records):
+    await records.create("user:a", "t1", "c1")
+    await records.finish("user:a", "t1", "input-required", interrupts=[{"id": "i1"}])
+    await records.claim("user:a", "t1", "r1", 1, message_id="m-1")
+    await records.finish("user:a", "t1", "input-required", interrupts=[{"id": "i2"}])
+    await records.claim("user:a", "t1", "r2", 2, message_id="m-2")
+    await records.unclaim("user:a", "t1", 2, message_id="m-2")
+    record = await records.get("user:a", "t1")
+    assert (record["state"], record["awaiting"]) == ("input-required", 2)
+    assert answered(record, "m-1") and not answered(record, "m-2")
+    await records.finish("user:a", "t1", "canceled")
+    await records.unclaim("user:a", "t1", 2, message_id="m-2")  # the task moved on: untouched
+    assert (await records.get("user:a", "t1"))["state"] == "canceled"
+
+
 async def test_concurrent_claims_have_one_winner(records):
     await records.create("user:a", "t1", "c1")
     await records.finish("user:a", "t1", "input-required", interrupts=[{"id": "i1"}])

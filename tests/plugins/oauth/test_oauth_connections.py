@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 import pytest
 from datarobot.auth.oauth import OAuthToken
 
+import tests.plugins.oauth.mock_server as mock
 from backend.platform.credentials import CredentialNeeded, CredentialSpec, PlatformOAuth
-from backend.platform.credentials.platform_oauth import NAMESPACE
+from backend.platform.credentials.platform_oauth import NAMESPACE, oauth_component
 from backend.platform.doc_store import APP_SCOPE, MemoryDocStore
 from backend.platform.identity import Caller
 from plugins.oauth.connections import (
     FLOW_NAMESPACE,
     FLOW_TTL,
     DisplayNames,
+    FlowClient,
     OAuthConnections,
     OAuthFlowRejected,
     _flow_id,
 )
-from tests.fakes.oauth import PROVIDER_ID, FakeAsyncOAuth
+from tests.fakes.oauth import PROVIDER_ID, FakeAsyncOAuth, fake_service
 
 A, B = "user:a", "user:b"
 GITHUB = CredentialSpec("token", "github")
@@ -45,7 +48,8 @@ def setup(memory):
     component = FakeAsyncOAuth([PROVIDER_ID])
     platform = PlatformOAuth(component, {"github": PROVIDER_ID}, store)
     clock = Clock()
-    return OAuthConnections(platform, store, DisplayNames(), clock), component, store, clock
+    conns = OAuthConnections(platform, store, DisplayNames(), clock, service=fake_service(lambda: component))
+    return conns, component, store, clock
 
 
 def params_for(url: str, **extra) -> dict:
@@ -186,3 +190,29 @@ async def test_reconnect_drops_the_cached_token(setup):
     assert (A, "github", PROVIDER_ID) not in conns.platform._cache
     second = await conns.platform.resolve(GITHUB, Ctx(A))
     assert second.token != first.token
+
+
+async def approve(url: str) -> dict:
+    """Consent at the mock service: the callback's query."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mock.app), base_url="http://mock") as browser:
+        decision = await browser.get("/authorize/decision", params={**httpx.URL(url).params, "allow": "1"})
+    return dict(httpx.URL(decision.headers["location"]).params)
+
+
+async def test_overlapping_connects_each_send_their_own_service_cookie(memory):
+    """The service keeps a sign-in in a cookie per provider. On one shared client the second start
+    replaces the first's, and the first callback, failing, deletes it: both connects fail."""
+    seen: list[httpx.Request] = []
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return await httpx.ASGITransport(app=mock.app).handle_async_request(request)
+
+    store, endpoint, transport = MemoryDocStore(memory), "http://mock/api/v2", httpx.MockTransport(record)
+    shared = oauth_component([mock.PROVIDER_ID], endpoint, "t", transport=transport)
+    platform = PlatformOAuth(shared, {"github": mock.PROVIDER_ID}, store)
+    conns = OAuthConnections(platform, store, DisplayNames(), service=FlowClient(endpoint, "t", transport=transport))
+    params = [await approve((await conns.start(A, "github", REDIRECT)).url) for _ in range(2)]
+    assert [await conns.finish(A, p) for p in params] == ["github", "github"]
+    cookies = [r.headers.get("cookie") for r in seen if r.url.path.endswith("/providers/callback/")]
+    assert cookies == [f"{mock.SESSION_COOKIE}={p['state']}" for p in params]

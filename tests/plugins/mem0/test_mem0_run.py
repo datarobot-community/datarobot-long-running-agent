@@ -20,7 +20,7 @@ from tests.fakes.runner_rig import CALLER, Rig, install, run
 
 APP = SPACE_ID  # the default MEM0_AGENT_ID is the app's memory space
 FACT = "Favorite color is teal"
-SECRET = "dr-tok-SECRET-123"
+SECRET = "dr-tok-SECRET-123"  # gitleaks:allow
 ALICE = Caller("alice@example.com", scope_for("alice@example.com"))
 BOB = Caller("bob@example.com", scope_for("bob@example.com"))
 
@@ -91,7 +91,7 @@ async def test_recall_reaches_the_model_and_the_checkpoint_but_not_messages_or_h
     assert [m for m in rig.gateway.requests[0]["messages"] if m["role"] == "user" and FACT in str(m["content"])] == []
     snapshots = [e for e in result.events if e.type.value in ("MESSAGES_SNAPSHOT", "STATE_SNAPSHOT")]
     assert snapshots and all(FACT not in e.model_dump_json() for e in snapshots)  # private state
-    recorded = (await graph_state(s.services, "t1"))["mem0_recall"]  # in the checkpoint (CTX-2)
+    recorded = (await graph_state(s.services, "t1"))["mem0_recall"]  # in the checkpoint
     assert recorded["user"] == CALLER.scope and FACT in recorded["block"] and len(recorded["block"]) <= 2000
     history = await s.services.threads.history(CALLER.scope, "t1")
     assert FACT not in json.dumps(history, default=str)
@@ -112,7 +112,7 @@ async def test_a_threshold_keeps_unrelated_memories_out(rig, started):
 
 
 async def test_a_resumed_turn_on_another_replica_reuses_the_recorded_recall(rig, started):
-    """CTX-2: the turn parks at an approval; mem0's answer changes; another replica (fresh
+    """The turn parks at an approval; mem0's answer changes; another replica (fresh
     plugin, no process state) resumes it. The model sees the recall the turn started with, and
     the second replica doesn't search."""
     first_mem0 = FakeMem0Gateway()

@@ -1,4 +1,4 @@
-"""The agent version a run is stamped with (RES-9, POL-5; see docs/concepts/runs.md).
+"""The agent version a run is stamped with (see docs/concepts/runs.md).
 
 A sha256 over what defines the agent's behaviour: the system prompt, every tool the model
 can call (name, description, argument schema), every subagent spec, the approval policy

@@ -2,8 +2,8 @@
 agent card, and the router that mounts both under ``/a2a`` (the card also at the root's
 ``/.well-known/agent-card.json``, where A2A clients fall back to).
 
-Mechanics: the run function, the caller lookup and the thread's
-pending interrupts come in as callables; nothing here imports ``backend.*``.
+Mechanics: the run function, the caller lookup, the thread's pending interrupts and the cancel
+come in as callables; nothing here imports ``backend.*``.
 
 a2a-sdk supplies the JSON-RPC dispatcher (v1.0 method names, plus the v0.3 ``message/send``
 family on the same endpoint), the types, SSE and error codes. The handler is ours rather than
@@ -67,6 +67,7 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from core.storage import RunBusy
 from core.xaa import FlowParams
 
 from .tasks import ClaimLost, TaskRecords, answered, valid_id
@@ -83,6 +84,12 @@ RunFn = Callable[[Any, RunAgentInput], AsyncIterator[BaseEvent]]
 # (caller, public thread id) -> the thread's pending AG-UI interrupts, from its checkpoint (the state
 # of record; the history mirror is best effort).
 PendingFn = Callable[[Any, str], Awaitable[list[dict[str, Any]]]]
+# (caller, public thread id, run id) -> True once that run, on whichever replica runs it, is asked
+# to stop; its replica stops it at its next heartbeat.
+CancelFn = Callable[[Any, str, str], Awaitable[bool]]
+# (caller, public thread id) -> the run id the thread's record holds while that run runs (a fresh
+# heartbeat, on whichever replica), else None.
+RunningFn = Callable[[Any, str], Awaitable[str | None]]
 _DONE = object()
 CANCELED = "Canceled by the client"
 KEEPALIVE = 15.0  # seconds of stream silence before an SSE comment (the AG-UI route's interval)
@@ -114,6 +121,9 @@ class _Live:
     items: list[Any] = field(default_factory=list)  # every stream item so far, ending in _DONE
     worker: asyncio.Task[None] | None = None
     generation: int | None = None  # the pause the run ended in, once recorded
+    claim: tuple[int | None, str] | None = None  # a resume's claim: (pause generation, message id)
+    refused: bool = False  # the run's start was refused as busy
+    started: asyncio.Event = field(default_factory=asyncio.Event)  # set at the run's first event or the worker's end
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
 
     def push(self, item: Any) -> None:
@@ -136,14 +146,18 @@ class _Live:
 
 class RunnerRequestHandler(RequestHandler):
     """A2A methods over ``run``: ``SendMessage``/``message/send``, ``SendStreamingMessage``/
-    ``message/stream``, ``GetTask``/``tasks/get``, ``CancelTask``/``tasks/cancel`` (best
-    effort), ``SubscribeToTask``/``tasks/resubscribe`` (same replica only) and the extended card
+    ``message/stream``, ``GetTask``/``tasks/get``, ``CancelTask``/``tasks/cancel`` (on any
+    replica), ``SubscribeToTask``/``tasks/resubscribe`` (same replica only) and the extended card
     (``build_router`` sets it). Push notifications and list are unsupported."""
 
-    def __init__(self, run: RunFn, pending: PendingFn, records: TaskRecords) -> None:
+    def __init__(
+        self, run: RunFn, pending: PendingFn, records: TaskRecords, cancel: CancelFn, running: RunningFn
+    ) -> None:
         self.run = run
         self.pending = pending
         self.records = records
+        self.cancel = cancel
+        self.running = running
         self.live: dict[str, _Live] = {}  # tasks running in this process, by taskId
 
     # ── sending ──
@@ -151,10 +165,15 @@ class RunnerRequestHandler(RequestHandler):
         caller = context.state["caller"]
         message = params.message
         if message.task_id:
-            task_id, context_id, data, resumed = await self._resume(caller, message)
+            task_id, context_id, data, claim = await self._resume(caller, message)
         else:
-            task_id, context_id, data, resumed = await self._new(caller, message)
-        return self._launch(_Live(TaskTranslator(task_id, context_id), caller, resumed), data)
+            task_id, context_id, data, claim = await self._new(caller, message)
+        live = self._launch(_Live(TaskTranslator(task_id, context_id), caller, claim is not None, claim=claim), data)
+        if claim is not None:  # a resume refused as busy gives its claim back and answers an error
+            await live.started.wait()
+            if live.refused:
+                raise InvalidParamsError(message="The task's context has a run in progress; answer again once it ends")
+        return live
 
     def _launch(self, live: _Live, data: RunAgentInput) -> _Live:
         task_id = live.translator.task_id
@@ -166,9 +185,10 @@ class RunnerRequestHandler(RequestHandler):
         live.worker = asyncio.create_task(
             self._work(live.caller, data, live), name=f"a2a-task-{task_id}", context=context
         )
+        live.worker.add_done_callback(lambda _: live.started.set())
         return live
 
-    async def _new(self, caller: Any, message: Any) -> tuple[str, str, RunAgentInput, bool]:
+    async def _new(self, caller: Any, message: Any) -> tuple[str, str, RunAgentInput, None]:
         context_id: str = message.context_id or str(uuid.uuid4())
         if not valid_id(context_id):
             raise InvalidParamsError(message="contextId is too long")
@@ -179,7 +199,7 @@ class RunnerRequestHandler(RequestHandler):
                 await self._check_context(caller, waiting, context_id)
             await self._check_thread(caller, context_id)
         await self.records.create(caller.scope, task_id, context_id)
-        return task_id, context_id, data, False
+        return task_id, context_id, data, None
 
     async def _check_context(self, caller: Any, waiting: str, context_id: str) -> None:
         """Turn a new message away while task ``waiting`` can still be answered; otherwise clear
@@ -195,7 +215,9 @@ class RunnerRequestHandler(RequestHandler):
                     data={"taskId": waiting},
                 )
             await self._stale(caller, waiting, context_id)
-        elif waiting in self.live:
+        elif waiting in self.live or (
+            record is not None and await self.running(caller, context_id) == record.get("run_id", waiting)
+        ):
             raise InvalidParamsError(message=f"Task {waiting} on this context is still running")
         else:
             await self.records.clear_context(caller.scope, context_id)
@@ -224,7 +246,7 @@ class RunnerRequestHandler(RequestHandler):
         pending = await self.pending(caller, record["context_id"])
         return pending if pending and _ids(pending) == _ids(record.get("interrupts")) else None
 
-    async def _resume(self, caller: Any, message: Any) -> tuple[str, str, RunAgentInput, bool]:
+    async def _resume(self, caller: Any, message: Any) -> tuple[str, str, RunAgentInput, tuple[int | None, str]]:
         task_id: str = message.task_id
         record = await self.records.get(caller.scope, task_id)
         if record is None:
@@ -266,7 +288,8 @@ class RunnerRequestHandler(RequestHandler):
                 "it has moved on)",
                 data={"taskId": task_id},
             ) from None
-        return task_id, context_id, data, True
+        claim: tuple[int | None, str] = (generation, message.message_id)
+        return task_id, context_id, data, claim
 
     async def _stale(self, caller: Any, task_id: str, context_id: str) -> None:
         error = "Canceled: the thread's pending input was answered outside this task"
@@ -278,6 +301,7 @@ class RunnerRequestHandler(RequestHandler):
         final: list[Any] = []  # held until the record is written, so tasks/get never lags
         try:
             async for event in self.run(caller, data):
+                live.started.set()
                 if tr.ended():
                     continue
                 out = tr.feed(event)
@@ -290,6 +314,11 @@ class RunnerRequestHandler(RequestHandler):
                 final = tr.fail(RuntimeError("The run ended without RUN_FINISHED"))
         except asyncio.CancelledError:
             final = final if tr.ended() else tr.cancel()
+        except RunBusy as exc:  # the thread has a run in progress: nothing broke
+            logger.info("A2A task %s refused: %s", tr.task_id, exc)
+            live.refused = True
+            if live.claim is None:  # a new task (or a cancel run) fails; a resume awaits its input again (_record)
+                final = final if tr.ended() else tr.fail(exc)
         except Exception as exc:  # the runner already recorded it (runs_failed, the span)
             logger.exception("A2A task %s failed", tr.task_id)
             final = final if tr.ended() else tr.fail(exc)
@@ -319,6 +348,10 @@ class RunnerRequestHandler(RequestHandler):
 
     async def _record(self, live: _Live) -> None:
         caller, tr = live.caller, live.translator
+        if live.refused and live.claim is not None:  # the resume never ran: the task awaits that input again
+            generation, message_id = live.claim
+            await self.records.unclaim(caller.scope, tr.task_id, generation, message_id=message_id)
+            return
         state, interrupts, error = tr.state, tr.interrupts, tr.error
         if live.canceling and state != "input-required":
             # The cancel run rejected the pending input; unless it failed before doing so, the
@@ -395,11 +428,17 @@ class RunnerRequestHandler(RequestHandler):
             return None
         if (live := self.live.get(params.id)) is not None and live.worker is not None:
             await self._stop(live)
+            if live.refused and live.claim is not None:  # the resume never ran: the task awaits its input
+                raise TaskNotCancelableError(message="The task can't be canceled (its context has a run in progress)")
             return live.translator.task()
         if record["state"] == "input-required":
             return await self._cancel_input(caller, record, context)
-        where = "on another replica" if record["state"] == "working" else record["state"]
-        raise TaskNotCancelableError(message=f"The task can't be canceled ({where})")
+        if record["state"] == "working":
+            # Running on another replica, under the task's own run id (a resume's, once resumed).
+            if await self.cancel(caller, record["context_id"], record.get("run_id") or record["task_id"]):
+                return task_from_record(record)  # as it stands: its replica stops it at its next beat
+            raise TaskNotCancelableError(message="The task can't be canceled (no run in progress)")
+        raise TaskNotCancelableError(message=f"The task can't be canceled ({record['state']})")
 
     async def _cancel_input(self, caller: Any, record: dict[str, Any], context: ServerCallContext) -> Task:
         """Cancel an ``input-required`` task by answering its pending interrupts ``cancelled``

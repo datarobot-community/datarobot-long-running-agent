@@ -19,7 +19,7 @@ from backend.platform.checkpointer import MemoryCheckpointStore
 from backend.platform.doc_store import MemoryDocStore
 from backend.platform.memory import MemoryContext
 from backend.platform.threads import MemoryThreadStore
-from core.storage import CheckpointStore, DocStore, ThreadStore, VersionMismatch
+from core.storage import CheckpointStore, DocStore, RunBusy, RunRecord, ThreadStore, VersionMismatch
 from tests.conftest import fake_settings
 from tests.fakes.memory import FakeMemoryService
 
@@ -142,6 +142,39 @@ async def test_refused_version_mismatch_writes_nothing(storage):
     assert (await threads.run_record(ALICE, "t1"))["status"] == "paused"
     flagged = await threads.start_run(ALICE, "t1", "r2", [], version="v2")
     assert flagged.version_mismatch == {"from": "v1", "to": "v2"}
+
+
+async def test_concurrent_starts_have_one_winner(storage):
+    _, threads, _ = storage()
+    other = storage()[1]
+    results = await asyncio.gather(
+        threads.start_run(ALICE, "t1", "r1", [msg("m1", "user", "One")]),
+        other.start_run(ALICE, "t1", "r2", [msg("m2", "user", "Two")]),
+        return_exceptions=True,
+    )
+    [winner] = [r for r in results if isinstance(r, RunRecord)]
+    assert [type(r) for r in results].count(RunBusy) == 1
+    assert (await threads.run_record(ALICE, "t1"))["run_id"] == winner.run_id
+
+
+async def test_a_cancel_stops_only_the_run_it_names(storage):
+    _, threads, _ = storage()
+    other = storage()[1]  # another process asks
+    assert not await other.request_cancel(ALICE, "t1")  # no thread
+    assert not await other.request_cancel(ALICE, "t1", "r1")  # nor a named run: no record is made for it
+    run = await threads.start_run(ALICE, "t1", "r1", [msg("m1", "user", "Hi")])
+    assert not await threads.heartbeat(run)
+    assert not await other.request_cancel(ALICE, "t1", "r2")  # a run the record doesn't hold
+    assert not await threads.heartbeat(run)
+    assert await other.request_cancel(ALICE, "t1", "r1")
+    assert await threads.heartbeat(run)  # the run's own process sees the mark
+    assert await other.request_cancel(ALICE, "t1")  # the run the record shows
+    await threads.finish_run(run, "cancelled")
+    assert not await other.request_cancel(ALICE, "t1", "r1")  # no run in progress
+    again = await threads.start_run(ALICE, "t1", "r1", [msg("m2", "user", "Again")])
+    assert not await threads.heartbeat(again)  # a run reusing the id starts without the spent mark
+    unnamed = await threads.start_run(ALICE, "t2", "", [msg("m3", "user", "Hi")])
+    assert not await threads.heartbeat(unnamed)  # a run without an id has no mark to read
 
 
 async def test_threads_are_per_scope(storage):

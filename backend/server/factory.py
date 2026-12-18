@@ -189,7 +189,7 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
         oauth_providers=settings.oauth.ids,
         strict=settings.strict_identity,
         datarobot_endpoint=settings.oauth_endpoint or settings.datarobot_endpoint,
-        datarobot_api_token=settings.datarobot_api_token,
+        datarobot_api_token=settings.app_token,
         store=store,
         session_secret_key=settings.session_secret_key,
         session_secret_key_previous=settings.session_secret_key_previous,
@@ -197,7 +197,7 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
         extra=extensions.credential_resolvers,
         oauth_factory=partial(oauth_component, retry_transport=retry_transport),
     )
-    # IDN-17: a credential configured nowhere fails here, not at the first call.
+    # A credential configured nowhere fails here, not at the first call.
     profile = get_profile(settings.agent_profile)
     tools = [*profile.tools, *extensions.tools]
     credentials.check(
@@ -206,7 +206,7 @@ def build_services(settings: Settings, plugins: Sequence[object] = ()) -> Servic
             **extensions.credential_specs,
         }
     )
-    # RES-9, POL-5: every run is stamped with this; see backend.server.run_version for what it covers.
+    # Every run is stamped with this; see backend.server.run_version for what it covers.
     endpoint = llm_endpoint(settings)
     model = endpoint.model
     version = agent_version(

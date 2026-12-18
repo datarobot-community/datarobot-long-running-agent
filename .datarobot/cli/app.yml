@@ -30,10 +30,10 @@ root:
     multiple: true
     help: >
       Which plugins do you want on (docs/guides/plugins.md)? Space toggles one.
-      OAuth also needs its section in workflow.yaml (plugins/oauth/README.md).
     options:
-      - name: "OAuth: per-user connections to third-party services"
+      - name: "OAuth: connect Google Drive, GitHub, Box or any DataRobot OAuth provider per user"
         value: oauth
+        requires: oauth
       - name: "MCP: tools from DataRobot Global MCP or any MCP server"
         value: mcp
       - name: "JDBC: SQL tools over data sources"
@@ -115,3 +115,61 @@ mem0:
     help: >
       Choose the extraction model for a new Mem0 space: a non-reasoning LLM Gateway model
       (default anthropic/claude-haiku-4-5-20251001).
+
+# Pulumi creates a DataRobot OAuth provider for each provider picked here (infra/README.md).
+oauth:
+  - key: oauth_providers
+    optional: true
+    multiple: true
+    help: >
+      Which OAuth providers do you want set up? Each needs an OAuth app you register with the
+      provider (docs/guides/oauth-apps.md). None keeps the providers you list in workflow.yaml.
+    options:
+      - name: Google
+        value: google
+        requires: oauth_google
+      - name: GitHub
+        value: github
+        requires: oauth_github
+      - name: Box
+        value: box
+        requires: oauth_box
+
+oauth_google:
+  - env: GOOGLE_CLIENT_ID
+    type: string
+    optional: false
+    help: >
+      Enter the client ID of your Google OAuth app, registered with the callback
+      http://localhost:8765/api/oauth/callback (docs/guides/oauth-apps.md).
+
+  - env: GOOGLE_CLIENT_SECRET
+    type: secret_string
+    optional: false
+    help: Enter the client secret of your Google OAuth app.
+
+oauth_github:
+  - env: GITHUB_CLIENT_ID
+    type: string
+    optional: false
+    help: >
+      Enter the client ID of your GitHub OAuth App, registered with the callback
+      http://localhost:8765/api/oauth/callback (docs/guides/oauth-apps.md).
+
+  - env: GITHUB_CLIENT_SECRET
+    type: secret_string
+    optional: false
+    help: Enter the client secret of your GitHub OAuth App.
+
+oauth_box:
+  - env: BOX_CLIENT_ID
+    type: string
+    optional: false
+    help: >
+      Enter the client ID of your Box OAuth app, registered with the callback
+      http://localhost:8765/api/oauth/callback (docs/guides/oauth-apps.md).
+
+  - env: BOX_CLIENT_SECRET
+    type: secret_string
+    optional: false
+    help: Enter the client secret of your Box OAuth app.

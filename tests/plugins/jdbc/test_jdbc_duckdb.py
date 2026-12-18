@@ -81,6 +81,7 @@ async def test_bind_parameters(db):
         "SELECT count(*) FROM orders -- all of them",
         "SELECT count(*) FROM orders; -- all of them",
         "-- lead\nSELECT count(*) FROM orders\n-- trail\n",
+        "SELECT count(*) FROM orders WHERE 'é' <> ''; -- усі",
     ],
 )
 async def test_query_tolerates_trailing_semicolon_and_comment(db, sql):

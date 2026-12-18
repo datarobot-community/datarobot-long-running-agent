@@ -20,8 +20,9 @@ flowchart LR
   subgraph W["dr workload"]
     A[Artifact] --> WL[Workload]
   end
-  UC -- "useCaseId" --> M[.datarobot.yaml]
-  MS -- "MEMORY_SPACE_ID" --> M
+  UC -- "DATAROBOT_USE_CASE_ID" --> D[task deploy]
+  MS -- "MEMORY_SPACE_ID" --> D
+  D -- "env of dr workload up" --> M[".datarobot.yaml ($NAME)"]
   M --> WL
   UC -- "DATAROBOT_USE_CASE_ID" --> E[.env]
   MS -- "MEMORY_SPACE_ID" --> E
@@ -34,11 +35,12 @@ Ids flow one way, from Pulumi to the app. Nothing flows back.
 
 | Resource | Owner | Created by | Reaches the app as | Deleted by |
 |---|---|---|---|---|
-| Use case | Pulumi | `task start`, `task deploy` | `useCaseId` in `.datarobot.yaml`; `DATAROBOT_USE_CASE_ID` in `.env` | `task infra:down` |
+| Use case | Pulumi | `task start`, `task deploy` | `useCaseId: $DATAROBOT_USE_CASE_ID` in `.datarobot.yaml`; `DATAROBOT_USE_CASE_ID` in `.env` | `task infra:down` |
 | Memory space | Pulumi | `task start`, `task deploy` | `MEMORY_SPACE_ID` | `task infra:down`, with all its threads |
 | Mem0 memory space | Pulumi, if `PLUGINS` in `.env` lists `mem0` | the same | `MEM0_SPACE_ID` | `task infra:down`, or the next update after `mem0` leaves `PLUGINS` |
-| Example API token credential | Pulumi, if `apiToken` is set | the same | `API_TOKEN_CREDENTIAL_ID` | `task infra:down` |
-| `SESSION_SECRET_KEY` credential | Pulumi, if `SESSION_SECRET_KEY` is in `.env` | the same | `SESSION_SECRET_KEY` (a `dr-credential:` reference) | `task infra:down` |
+| OAuth providers (Google, GitHub, Box) | Pulumi, if `PLUGINS` in `.env` lists `oauth`, one per provider whose client ID and secret are in `.env` | the same | `OAUTH_PROVIDERS` | `task infra:down`, or the next update without its ID and secret or after `oauth` leaves `PLUGINS`, with every user's connection |
+| Example API token credential | Pulumi, if `apiToken` is set | the same | `API_TOKEN_CREDENTIAL_ID`, once you add an entry for it | `task infra:down` |
+| `SESSION_SECRET_KEY` credential | Pulumi, if `SESSION_SECRET_KEY` is in `.env` | the same | `SESSION_SECRET_KEY`, from the `SESSION_SECRET_KEY_CREDENTIAL` output (a `dr-credential:` reference) | `task infra:down` |
 | Artifact and image | `dr workload` | `task deploy` | | `dr workload delete --purge` |
 | Workload | `dr workload` | `task deploy` | `WORKLOAD_ID`, set by the platform | `dr workload delete` |
 
@@ -49,15 +51,15 @@ only reads it and never deletes it.
 
 Local runs and the deployment never share a memory space or a use case.
 
-| Stack | Name | Updated by | Ids written to |
+| Stack | Name | Updated by | Ids reach the app through |
 |---|---|---|---|
-| Dev | `INFRA_DEV_STACK`, default `dev` | `task start` | `.env` |
-| Deployed | `INFRA_STACK`, default `prod` | `task deploy` | `.datarobot.yaml` |
+| Dev | `INFRA_DEV_STACK`, default `dev` | `task start` | `.env`, written by Pulumi |
+| Deployed | `INFRA_STACK`, default `prod` | `task deploy` | the environment of `dr workload up`, which fills `$NAME` in `.datarobot.yaml` |
 
 A second deployment is a second stack: set `INFRA_STACK` and give the workload its own name.
 
-The LLM is the same in both: `task deploy` passes `LLM_MODEL` and `LLM_WORKLOAD_ID` from `.env` to
-the workload, through the stack's outputs.
+The LLM is the same in both: `.datarobot.yaml` reads `LLM_MODEL` and `LLM_WORKLOAD_ID` from `.env`,
+which `task deploy` loads.
 
 ## Local set-up
 
@@ -94,17 +96,23 @@ sequenceDiagram
   U->>T: task deploy
   T->>P: pulumi up (deployed stack)
   P->>D: create or update use case, memory space
-  P->>P: write useCaseId and MEMORY_SPACE_ID into .datarobot.yaml, PLUGINS into .deploy.env
-  T->>C: dr workload up
+  P->>P: write PLUGINS into .deploy.env
+  T->>P: pulumi stack output (the ids)
+  T->>C: dr workload up, with the ids in its environment
+  C->>C: fill $NAME in .datarobot.yaml
   C->>D: build the image, create or roll the workload, link it to the use case
 ```
 
-A second `task deploy` with nothing changed changes nothing: Pulumi finds no difference, the
-manifest is rewritten to the same text, and `dr workload up` reports "Already up to date".
+A second `task deploy` with nothing changed changes nothing: Pulumi finds no difference, and
+`dr workload up` fills in the same ids and reports "Already up to date". No deploy writes an id to
+a tracked file: `.datarobot.yaml` holds `$NAME` references, never values.
 
-Commit `.datarobot.yaml` after the first deploy. It holds the `workloadId`, `useCaseId` and the
-infra outputs block, so other clones deploy the same workload on the same resources. Pulumi's
-state is not in the repo: use a shared backend (Pulumi Cloud, or a bucket) for a team.
+Commit `.datarobot.yaml` after the first deploy, which writes its `workloadId`, so other clones
+deploy the same workload. They get the same resources from the same Pulumi stack, so Pulumi's
+state must be shared too: use a shared backend (Pulumi Cloud, or a bucket) for a team.
+
+A bare `dr workload up` fails on the unset `$MEMORY_SPACE_ID` and `$DATAROBOT_USE_CASE_ID`: deploy
+with `task deploy`, which sets them, and preview with `task deploy:plan`.
 
 ### Build settings
 
@@ -137,9 +145,18 @@ Declare it in `infra/__main__.py` and add its id to `outputs` under an env-var-s
 outputs["MY_THING_ID"] = thing.id
 ```
 
-The next `task deploy` exports it and writes it between `# >>> infra outputs` and
-`# <<< infra outputs` in `.datarobot.yaml`. Removing it removes the variable. Export ids, never
-secrets: store a secret as a DataRobot credential and export the credential's id.
+Then give the workload an entry for it in `.datarobot.yaml`, under `environmentVars`:
+
+```yaml
+- source: string
+  name: MY_THING_ID
+  value: $MY_THING_ID
+```
+
+`task deploy` puts every output in the environment of `dr workload up`, which fills in the value.
+An unset `$NAME` fails the deploy; write `${MY_THING_ID:-}` for an output that can be missing.
+Export ids, never secrets: store a secret as a DataRobot credential and export the credential's
+id.
 
 ## Cleaning up
 

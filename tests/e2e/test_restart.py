@@ -8,47 +8,13 @@ approval. Skipped unless ``E2E_URL`` is a local backend: a deployed one can't be
 from __future__ import annotations
 
 import os
-import socket
-import subprocess
-import sys
-import time
 import uuid
-from pathlib import Path
 
 import httpx
 import pytest
 
 from tests.e2e.agui import approval_turn
-
-
-def start(port: int, log: Path) -> subprocess.Popen:
-    """The backend on ``port``, once /health answers."""
-    with log.open("a") as out:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port)],
-            stdout=out,
-            stderr=subprocess.STDOUT,
-        )
-    try:
-        deadline = time.monotonic() + 60
-        while True:
-            assert proc.poll() is None, f"backend exited:\n{log.read_text()[-2000:]}"
-            try:
-                if httpx.get(f"http://127.0.0.1:{port}/health").status_code == 200:
-                    return proc
-            except httpx.TransportError:
-                pass
-            assert time.monotonic() < deadline, "backend did not start in 60s"
-            time.sleep(0.5)
-    except BaseException:
-        stop(proc)
-        raise
-
-
-def stop(proc: subprocess.Popen) -> None:
-    # A kill, not a shutdown: nothing may depend on the process flushing state on its way out.
-    proc.kill()
-    proc.wait(10)
+from tests.e2e.server import free_port, start, stop
 
 
 def test_approval_survives_a_backend_restart(tmp_path):
@@ -57,15 +23,15 @@ def test_approval_survives_a_backend_restart(tmp_path):
         pytest.skip("E2E_URL is unset")
     if httpx.URL(url).host not in ("localhost", "127.0.0.1"):
         pytest.skip("E2E_URL is not a local backend")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     log = tmp_path / "backend.log"
-    servers = [start(port, log)]
+    servers = [start("backend.main:app", port, log)]
 
     def restart(_interrupts):
-        stop(servers[-1])
-        servers.append(start(port, log))
+        # A kill, not a shutdown: nothing may depend on the process flushing state on its way out.
+        servers[-1].kill()
+        servers[-1].wait(10)
+        servers.append(start("backend.main:app", port, log))
         print(f"\n== restarted the backend: pid {servers[0].pid} killed, pid {servers[-1].pid} serving")
 
     thread_id = str(uuid.uuid4())

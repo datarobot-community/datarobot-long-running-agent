@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 
 import httpx
 import pytest
 from datarobot.application_utils.persistence import (
     DRMemoryNotFoundError,
+    DRMemoryServiceError,
     DRMemoryUnavailableError,
     DRMemoryVersionConflictError,
 )
 
+from backend.platform import threads as threads_mod
 from backend.platform.checkpointer import MemoryCheckpointStore
 from backend.platform.doc_store import MemoryDocStore
-from backend.platform.memory import PATCH_RETRIES, MemoryContext, ThreadSession, cas_patch, find
+from backend.platform.memory import PATCH_RETRIES, MemoryContext, ThreadMessage, ThreadSession, cas_patch, find
 from backend.platform.resilience import RetryTransport
 from backend.platform.threads import MemoryThreadStore
 from tests.conftest import env_settings, fake_settings
@@ -174,6 +178,64 @@ async def test_history_has_no_duplicates_after_a_retried_batch_and_failed_patch(
     await memory.aclose()
 
 
+async def test_retried_start_patch_keeps_its_own_run(fake):
+    """A start PATCH applied whose response was lost: the retry's conflict re-reads the record,
+    finds this call's own write, and neither refuses the run as busy nor writes it again."""
+    memory = await context(fake)
+    store = MemoryThreadStore(memory)
+    await store.ensure_thread("user:a", "t1")
+    fake.reset_calls()
+    fake.fault("PATCH", "sessions/{id}/", after_apply=True)
+    run = await store.start_run("user:a", "t1", "r1", _msgs("m1"))
+    assert fake.calls["PATCH /api/v2/memory/{id}/sessions/{id}/"] == 2  # applied, then the retry's 409
+    record = await store.run_record("user:a", "t1")
+    assert record is not None and (record["status"], record["run_id"]) == ("running", "r1")
+    await store.finish_run(run, "completed")  # the returned record still writes
+    assert fake.live("//da-thread/")[0].metadata["status"] == "completed"
+    await memory.aclose()
+
+
+async def test_a_failed_end_after_a_failed_message_post_raises_the_post_error(fake, caplog):
+    """The ``error`` end write is best effort: when it fails too, the message post's error is
+    the one raised, and the failed end is logged."""
+    memory = await context(fake)
+    store = MemoryThreadStore(memory)
+    await store.ensure_thread("user:a", "t1")
+    fake.fault("POST", "sessions/{id}/events/batch/", status=500)
+    ends = lambda request, _session: json.loads(request.content)["metadata"].get("status") == "error"  # noqa: E731
+    fake.fault("PATCH", "sessions/{id}/", status=400, match=ends)
+    with pytest.raises(DRMemoryServiceError) as raised:
+        await store.start_run("user:a", "t1", "r1", _msgs("m1"))
+    assert raised.value.status_code == 500
+    assert "not ended" in caplog.text
+    await memory.aclose()
+
+
+async def test_a_failed_message_post_never_ends_a_run_that_took_the_thread_over(fake, monkeypatch):
+    """The post outlasted the stale window and another run took the thread: its record stays."""
+    memory = await context(fake)
+    store, other = MemoryThreadStore(memory), MemoryThreadStore(memory)
+    await store.ensure_thread("user:a", "t1")
+    post = ThreadMessage.post_batch
+
+    async def slow_failing_post(*, session, events):
+        if events[0]["message_id"] != "m1":
+            return await post(session=session, events=events)
+        monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 0.001)
+        await asyncio.sleep(0.01)
+        await other.start_run("user:a", "t1", "r2", _msgs("m2"))
+        monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 5.0)
+        raise httpx.ReadTimeout("post")
+
+    monkeypatch.setattr(ThreadMessage, "post_batch", slow_failing_post)
+    with pytest.raises(httpx.ReadTimeout):
+        await store.start_run("user:a", "t1", "r1", _msgs("m1"))
+    record = await other.run_record("user:a", "t1")
+    assert record is not None
+    assert (record["run_id"], record["status"]) == ("r2", "running")
+    await memory.aclose()
+
+
 async def test_retried_thread_delete_still_deletes_the_checkpoint_log(fake):
     """Both session DELETEs applied but lost their responses: the retries' 404s must not
     fail the thread delete (a 500) or leave the checkpoint log behind."""
@@ -191,3 +253,17 @@ async def test_retried_thread_delete_still_deletes_the_checkpoint_log(fake):
     assert fake.live("//da-thread/") == [] and fake.live("//da-ckpt/") == []
     assert "t1" not in saver._logs
     await memory.aclose()
+
+
+async def test_each_request_sends_the_current_app_token(fake, monkeypatch):
+    tokens = iter(["startup", "renewed"])
+    monkeypatch.setattr("backend.config.workload_token", lambda: next(tokens))
+    seen: list[str] = []
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["authorization"])
+        return await fake.transport.handle_async_request(request)
+
+    memory = MemoryContext(fake_settings(datarobot_api_token=""), transport=httpx.MockTransport(record))
+    await memory.space()
+    assert seen == ["Bearer renewed"]

@@ -55,9 +55,7 @@ class GuardrailsPlugin:
             from .moderation import build_moderator
 
             settings = context.settings
-            self._built[kind] = build_moderator(
-                raw, endpoint=settings.datarobot_endpoint, api_token=settings.datarobot_api_token
-            )
+            self._built[kind] = build_moderator(raw, endpoint=settings.datarobot_endpoint, api_token=settings.app_token)
         return None if self._built[kind] is False else self._built[kind]
 
     def moderator(self, context: PluginContext) -> Any:
@@ -99,17 +97,34 @@ class GuardrailsPlugin:
 
         @asynccontextmanager
         async def lifespan() -> AsyncGenerator[None]:
-            metrics = "on" if os.getenv("MLOPS_DEPLOYMENT_ID") else "off (no MLOPS_DEPLOYMENT_ID)"
             logger.info(
-                "Guardrails: %s; tool outputs: %s; custom metrics %s",
+                "Guardrails: %s; tool outputs: %s; guard metrics %s",
                 described(moderator) if moderator else "off",
                 described(tools) if tools else "off",
-                metrics,
+                _metrics_state(),
             )
             await _warm_token_counter()
-            yield
+            try:
+                yield
+            finally:
+                for m in (moderator, tools):
+                    if hasattr(m, "close"):
+                        await m.close()
 
         return lifespan()
+
+
+def _metrics_state() -> str:
+    """Whether OTel guard metrics go out: the dome records them only with ``OTEL_EXPORTER_OTLP_ENDPOINT``
+    set, into the app's meter provider, which exists only with ``OTEL_METRICS_ENABLED`` (``telemetry``)."""
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics import MeterProvider
+
+    if not os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
+        return "off (no OTEL_EXPORTER_OTLP_ENDPOINT)"
+    if not isinstance(metrics.get_meter_provider(), MeterProvider):
+        return "off (no OTel meter provider: OTEL_METRICS_ENABLED)"
+    return "on"
 
 
 async def _warm_token_counter() -> None:

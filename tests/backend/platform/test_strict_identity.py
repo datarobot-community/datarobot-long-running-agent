@@ -1,4 +1,4 @@
-"""STRICT_IDENTITY (IDN-6): no shared token stands in for a per-user one, and a mutable-only
+"""STRICT_IDENTITY: no shared token stands in for a per-user one, and a mutable-only
 identity is refused. Off (the default), behavior is unchanged."""
 
 from __future__ import annotations

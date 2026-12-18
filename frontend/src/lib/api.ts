@@ -52,7 +52,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", ...init?.headers },
   });
-  if (!response.ok) throw new Error(`${init?.method ?? "GET"} ${path} failed: ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`${init?.method ?? "GET"} ${path} failed: ${response.status}`);
+    throw Object.assign(error, { status: response.status });
+  }
   return response.json() as Promise<T>;
 }
 
@@ -66,8 +69,9 @@ export const api = {
   rename: (threadId: string, title: string) =>
     request(`/api/threads/${threadId}`, { method: "PATCH", body: JSON.stringify({ title }) }),
   remove: (threadId: string) => request(`/api/threads/${threadId}`, { method: "DELETE" }),
-  /** Stop the thread's live run. Closing the stream only detaches from it. */
-  cancelRun: (threadId: string) => request(`/api/threads/${threadId}/run/cancel`, { method: "POST" }),
+  /** Stop the thread's live run, or the run `runId` names. Closing the stream only detaches from it. */
+  cancelRun: (threadId: string, runId?: string) =>
+    request(`/api/threads/${threadId}/run/cancel`, { method: "POST", body: JSON.stringify({ run_id: runId }) }),
   getSettings: () => request<UserSettings>("/api/settings"),
   /** RFC 7386 merge patch: null resets a key to its default. */
   patchSettings: (changes: Partial<UserSettings>) =>

@@ -95,7 +95,7 @@ async def test_a_forked_subagent_is_counted_once(rig):
 
 
 async def test_subagent_spend_carries_across_an_approval_pause(rig):
-    """BUD-4 with a subagent: its spend before the pause still counts after the resume."""
+    """A subagent's spend before the pause still counts after the resume."""
     a = services(rig, model_calls=4)
     rig.gateway.script(TASK, ok("It is noon"), tool_call(*SEND, call_id="call_2"))
     (interrupt,) = (await run(a, "t1", "Find the time, then send it to Ada")).interrupts()

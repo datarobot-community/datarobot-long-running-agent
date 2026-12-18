@@ -354,7 +354,7 @@ async def test_run_cache_resolves_again_near_expiry():
 
 
 async def test_run_cache_reuses_a_token_for_at_most_max_age():
-    """IDN-7: a token is not kept for its whole lifetime, only ``max_age`` seconds after it was
+    """A token is not kept for its whole lifetime, only ``max_age`` seconds after it was
     resolved (``CREDENTIAL_CACHE_SECONDS``)."""
     now = [100.0]
     resolver = Expiring(timedelta(hours=1))

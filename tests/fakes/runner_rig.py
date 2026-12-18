@@ -6,6 +6,7 @@ fakes, so tests can check what a replica that never saw a thread replays from st
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -84,6 +85,19 @@ class Rig:
     async def aclose(self) -> None:
         for services in self.built:
             await services.memory.aclose()
+
+
+def hold_calls(monkeypatch, obj: Any, name: str) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold each call of ``obj.name`` until ``release`` is set; ``held`` is set once one waits."""
+    call, held, release = getattr(obj, name), asyncio.Event(), asyncio.Event()
+
+    async def held_call(*args, **kwargs):
+        held.set()
+        await release.wait()
+        return await call(*args, **kwargs)
+
+    monkeypatch.setattr(obj, name, held_call)
+    return held, release
 
 
 def install(monkeypatch, gateway: FakeGateway, fake: FakeMemoryService) -> None:

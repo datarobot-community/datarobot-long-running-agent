@@ -66,12 +66,10 @@ The template is one workload serving requests. These need something outside it:
 ## Known limitations
 
 - A client that disconnects detaches and the run carries on. It can stream the run again
-  from any replica, but only the replica running it can cancel it
-  ([Live runs](live-runs.md)). A chat-completions run still ends with its request.
+  from any replica ([Live runs](live-runs.md)). A chat-completions run still ends with its
+  request.
 - A rollout stops live runs. They read `interrupted` and continue on the thread's next
   message ([Shutdown](live-runs.md#shutdown)).
-- Two replicas resuming the same thread at the same moment can both write to it. Only one
-  should resume a thread at a time.
 - Subagents run inside their parent's run. They can't pause and wake the parent on their own,
   and `run_limits`, replay safety and some guardrails don't reach inside every kind of subagent
   (see each page).

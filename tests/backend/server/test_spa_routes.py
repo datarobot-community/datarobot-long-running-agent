@@ -4,10 +4,14 @@ route answers (a GET to a POST-only route, the agent card with A2A off) is a JSO
 
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.server.factory import create_app
+from plugins.oauth import OAuthPlugin
 from tests.conftest import fake_settings
 
 
@@ -43,3 +47,15 @@ def test_health_and_spa(client):
         response = client.get(path)
         assert response.status_code == 200 and "__APP_CONFIG__" in response.text
     assert client.get("/healthcheck.svg").text == "<svg/>"  # a segment match, not a prefix one
+
+
+def test_api_config_is_the_pages_config(tmp_path):
+    (tmp_path / "index.html").write_text("<html><head></head><body></body></html>")
+    plugin = OAuthPlugin()
+    settings = fake_settings([plugin], static_dir=str(tmp_path), oauth={"providers": {"github": {"id": "p"}}})
+    client = TestClient(create_app(settings, [plugin]))
+    match = re.search(r"window.__APP_CONFIG__=(\{.*?\})</script>", client.get("/").text)
+    assert match
+    page = json.loads(match.group(1))
+    assert "oauth" in page["plugins"]
+    assert client.get("/api/config").json() == {"plugins": page["plugins"], "commands": page["commands"]}

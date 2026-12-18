@@ -1,8 +1,8 @@
 """HTTP routes: list, connect and disconnect providers, and the provider's redirect back.
 
 The ``PlatformOAuth`` resolver is looked up per request on the app's credential chain (it is
-built after plugins are collected); its component does the platform calls, so the plugin owns
-no second one.
+built after plugins are collected). The consent flow calls the OAuth service through ``service``
+(``FlowClient``).
 
 ``/authorize`` returns the flow's public id and the server's start time; the callback page's
 message carries the flow id (and provider) whenever the flow was found, so the browser
@@ -24,7 +24,7 @@ from typing import Any, override
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from .connections import DisplayNames, FlowStore, FlowSweep, OAuthConnections, OAuthFlowRejected, flow_id
+from .connections import DisplayNames, FlowStore, FlowSweep, OAuthConnections, OAuthFlowRejected, OpenService, flow_id
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,8 @@ try {{ new BroadcastChannel({json.dumps(CHANNEL)}).postMessage(msg); }} catch (e
 try {{ if (window.opener) window.opener.postMessage(msg, window.location.origin); }} catch (e) {{}}
 if (msg.ok) setTimeout(() => window.close(), 300);
 </script></body></html>"""
-    return HTMLResponse(html, status_code=200 if error is None else 400)
+    # The page's URL holds the code and state: no Referer carries them to the app's link or favicon.
+    return HTMLResponse(html, status_code=200 if error is None else 400, headers={"Referrer-Policy": "no-referrer"})
 
 
 def build_router(
@@ -90,6 +91,7 @@ def build_router(
     names: DisplayNames,
     *,
     caller: Callable[[], Any],
+    service: OpenService,
     root_path: str = "",
     redirect_uri: str | None = None,
     clock: Callable[[], float] = time.time,
@@ -101,7 +103,7 @@ def build_router(
         platform = request.app.state.services.runner.credentials.resolver("platform_oauth")
         if platform is None:
             raise HTTPException(503, "OAuth isn't configured")
-        return OAuthConnections(platform, store, names, clock, sweep)
+        return OAuthConnections(platform, store, names, clock, sweep, service=service)
 
     def known(conns: OAuthConnections, name: str) -> None:
         if name not in conns.providers:
@@ -116,6 +118,7 @@ def build_router(
         conns = connections(request)
         known(conns, name)
         callback = redirect_uri or public_base_url(request, root_path) + CALLBACK_PATH
+        logger.info("OAuth authorize %s, callback %s", name, callback)
         started = await conns.start(caller().scope, name, callback)
         return {"redirect_url": started.url, "flow": started.flow, "started_at": started.started_at}
 

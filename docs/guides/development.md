@@ -19,10 +19,9 @@ flags the template needs: [API contract](../reference/api-contract.md)), `task i
 `task infra:up:dev`, which has Pulumi
 create the dev use case and memory space and writes their ids to `.env`
 ([Resources](../concepts/resources.md)). `dr dotenv setup` asks the questions in
-`.datarobot/cli/*.yml` (LLM model, Mem0, the Pulumi passphrase) and takes
-`DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN` from your `dr auth login`. It asks only while
-`.env` is incomplete; run `dr dotenv setup` to answer again. For a scripted setup, run
-`dr dotenv setup --yes` first: it takes the defaults.
+`.datarobot/cli/*.yml` (LLM model, Mem0, OAuth apps, the Pulumi passphrase) and takes
+`DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN` from your `dr auth login`. `task start` opens it on
+every run. For a scripted setup, run `dr dotenv setup --yes` first: it takes the defaults.
 
 `task dev` and `task e2e` load `.env`. The backend doesn't read `.env` itself, so to run the
 commands below by hand, export it first:
@@ -98,7 +97,8 @@ The backend tests run offline, against fakes of the LLM Gateway and Memory Servi
 backend: chat, pause on approval, approve, check the saved history, delegate to a subagent, delete
 a thread, answer over chat completions (plain and streamed), find a run's trace in DataRobot, and
 on a deployed backend, the page with its app config.
-`test_credentials.py` starts its own server and checks credential pauses. `test_restart.py`, with
+`test_credentials.py` starts its own server and checks credential pauses. `test_plugin_oauth.py`
+runs its own app on the mock OAuth service: connecting GitHub resumes the turn. `test_restart.py`, with
 a local `E2E_URL` only, starts its own backend, kills it at an approval and approves on a new one,
 which resumes the run from the Memory Service. `test_plugin_guardrails.py`, with `E2E_GUARDRAILS=1`
 and guardrails in the backend's `PLUGINS`, checks the guard reply and the moderation metrics. `test_plugin_mcp.py`, with `E2E_MCP=1` and mcp in

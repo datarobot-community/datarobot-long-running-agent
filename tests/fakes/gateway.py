@@ -186,6 +186,13 @@ class FakeGateway:
     requests: list[dict[str, Any]] = field(default_factory=list)
     default: Step | None = None
 
+    async def called(self, calls: int = 0) -> None:
+        """Until the model has been called more than ``calls`` times: a run waits on it."""
+        for _ in range(200):
+            if self.calls > calls:
+                return
+            await asyncio.sleep(0.01)
+
     def script(self, *steps: Step) -> None:
         self.steps.extend(steps)
 

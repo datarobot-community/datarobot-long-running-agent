@@ -122,10 +122,8 @@ def test_verdict_mapping_block_wins_over_replace():
     assert _verdict(EvaluationResult(blocked=False)).action == "pass"
 
 
-@pytest.mark.parametrize("action", ["block", "score"])
-async def test_timeout_adapter_is_unavailable(offline_dome, monkeypatch, caplog, action):
-    """An OOTB guard has no deadline in the dome: the adapter's stage deadline (timeout_sec 2,
-    plus the 1 s grace) makes the stage unavailable, whatever timeout_action says."""
+async def test_hanging_guard_is_cut_off_by_the_dome(offline_dome, monkeypatch, caplog):
+    """Under block the dome's fail-closed timeout block is unavailable, not a policy block."""
     from datarobot_dome.guard_executor import AsyncGuardExecutor
 
     async def hang(self, guard, copy_df, stage):
@@ -133,7 +131,23 @@ async def test_timeout_adapter_is_unavailable(offline_dome, monkeypatch, caplog,
 
     monkeypatch.setattr(AsyncGuardExecutor, "run_ootb_guard", hang)
     monkeypatch.setattr(moderation_module, "RETRY_DELAYS", ())  # one try
-    m = moderator(config(token_guard("prompt"), timeout_sec=2, timeout_action=action))
+    m = moderator(config(token_guard("prompt"), timeout_sec=2, timeout_action="block"))
+    started = asyncio.get_running_loop().time()
+    verdict = await m.prompt("hi")
+    assert (verdict.action, verdict.text) == ("unavailable", "no score from Prompt Token Limit")
+    assert 1.9 < asyncio.get_running_loop().time() - started < 2.9
+    assert "guardrails prompt: unavailable (no score from Prompt Token Limit) after 1 tries" in caplog.text
+
+
+async def test_timeout_adapter_is_unavailable(offline_dome, monkeypatch, caplog):
+    """A hanging dome hits the adapter's deadline: unavailable."""
+
+    async def hang(text):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(moderation_module, "RETRY_DELAYS", ())  # one try
+    m = moderator(config(token_guard("prompt"), timeout_sec=2))
+    m.pipeline.evaluate_prompt_async = hang
     started = asyncio.get_running_loop().time()
     verdict = await m.prompt("hi")
     assert (verdict.action, verdict.text) == ("unavailable", "timed out after 3s")
@@ -158,8 +172,7 @@ def nim_guard(action: str = "block") -> dict:
 
 @pytest.mark.parametrize("action", ["block", "score"])
 async def test_native_timeout_is_unavailable_not_a_block(offline_dome, monkeypatch, action):
-    """Guards that call out time out inside the dome. timeout_action is forced to score, so the
-    dome passes the input with no score, which the adapter reads as unavailable."""
+    """A guard timeout inside the dome is unavailable under either timeout_action."""
     from datarobot_dome.guards.nim_jailbreak_guard import NIMJailbreakGuard
 
     async def timeout(self, text, session):
@@ -167,9 +180,30 @@ async def test_native_timeout_is_unavailable_not_a_block(offline_dome, monkeypat
 
     monkeypatch.setattr(NIMJailbreakGuard, "classify", timeout)
     m = moderator(config(nim_guard(), timeout_sec=2, timeout_action=action))
-    assert m.pipeline._pipeline.guard_timeout_action == "score"
+    assert m.pipeline._pipeline.guard_timeout_action == action  # not overridden
     verdict = await m.prompt("hi")
     assert (verdict.action, verdict.text) == ("unavailable", "no score from Jailbreak")
+
+
+@pytest.mark.parametrize("action", ["block", "score"])
+async def test_a_policy_block_wins_over_a_guard_that_failed(offline_dome, monkeypatch, action):
+    """A scored guard's block stays a block when another guard times out."""
+    from datarobot_dome.guards.nim_jailbreak_guard import NIMJailbreakGuard
+
+    async def timeout(self, text, session):
+        raise TimeoutError
+
+    monkeypatch.setattr(NIMJailbreakGuard, "classify", timeout)
+    m = moderator(config(token_guard("prompt", limit=1, message="Too long."), nim_guard(), timeout_action=action))
+    verdict = await m.prompt("one two three")
+    assert verdict.action == "block" and (verdict.text or "").startswith("Too long.")  # the dome joins its messages
+
+
+async def test_a_block_no_failed_guard_explains_stays_a_block(offline_dome):
+    """Every guard scored, but the block's column isn't found: fail closed, never a pass."""
+    m = moderator(config(token_guard("prompt", limit=1, message="Too long.")))
+    m.blocking["prompt"] = [("Prompt Token Limit", "renamed_enforced_column")]
+    assert (await m.prompt("one two three")).action == "block"
 
 
 async def test_guard_error_is_unavailable_and_retried(offline_dome, caplog):
@@ -190,14 +224,17 @@ async def test_guard_error_is_unavailable_and_retried(offline_dome, caplog):
     assert "guardrails prompt: unavailable (no score from Prompt Token Limit) after 3 tries" in caplog.text
 
 
-async def test_failing_report_only_guard_does_not_make_the_stage_unavailable(offline_dome):
+@pytest.mark.parametrize("action", ["block", "score"])
+async def test_failing_report_only_guard_does_not_make_the_stage_unavailable(offline_dome, action):
+    """A failing report guard passes, even under block."""
     import datarobot_dome.guard_executor
 
     def broken(text, encoding="cl100k_base"):
         raise OSError("no encoding")
 
     offline_dome.setattr(datarobot_dome.guard_executor, "get_token_count", broken)
-    assert (await moderator(config(token_guard("response", "report"))).response("a b", prompt="q")).action == "pass"
+    m = moderator(config(token_guard("response", "report"), timeout_action=action))
+    assert (await m.response("a b", prompt="q")).action == "pass"
 
 
 async def test_raising_pipeline_is_unavailable_then_recovers(offline_dome):
@@ -234,6 +271,150 @@ async def test_outcome_is_set_on_the_current_span(offline_dome, spans):
     (run,) = [s for s in spans.get_finished_spans() if s.name == "run"]
     assert run.attributes["guardrails.prompt.outcome"] == "block"
     assert run.attributes["guardrails.response.outcome"] == "pass"
+
+
+# ── metrics ──
+
+
+def otel_moderator(monkeypatch, cfg: dict):
+    """An offline moderator reporting OTel metrics, with force_flush a no-op so ``collected``
+    still sees delta counters."""
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.invalid")
+    m = moderator(cfg)
+    session = m.pipeline._pipeline.otel_metrics_session
+    assert session is not None
+    monkeypatch.setattr(session, "force_flush", lambda: None)
+    return m
+
+
+def collected(reader) -> dict[str, float]:
+    """Each ``datarobot.moderations.*`` metric's value (a histogram's count)."""
+    out = {}
+    for rm in reader.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                if metric.name.startswith("datarobot.moderations."):
+                    (point,) = metric.data.data_points
+                    out[metric.name.removeprefix("datarobot.moderations.")] = getattr(point, "value", None) or getattr(
+                        point, "count", 0
+                    )
+    return out
+
+
+async def test_a_request_reports_its_guard_metrics_as_one_row(offline_dome, monkeypatch, metric_reader):
+    """report_metrics adds guard scores, enforced counts, blocks and violations to the stage totals."""
+    m = otel_moderator(
+        monkeypatch, config(token_guard("prompt", limit=3), token_guard("response", action="report", limit=1))
+    )
+    prompt = await m.prompt("one two")
+    response = await m.response("one two three", prompt="one two")
+    assert (prompt.action, response.action) == ("pass", "pass")
+    assert prompt.frame is not None and response.frame is not None
+    before = collected(metric_reader)
+    assert "prompt_token_limit_guard_average_score_for_prompts" not in before
+    assert before["total_prompts"] == before["total_responses"] == 1
+
+    m.report_metrics([prompt], response)
+    await m.drain()
+    after = collected(metric_reader)
+    assert after["prompt_token_limit_guard_average_score_for_prompts"] == 2
+    assert after["response_token_limit_guard_average_score_for_responses"] == 3
+    assert after["response_token_limit_guard_reported_responses"] == 1
+    assert after["blocked_prompts"] == after["blocked_responses"] == 0
+    assert after["violation_count"] == 1
+    assert "total_prompts" not in after  # the stage calls counted them; not counted twice
+
+
+async def test_a_blocked_prompt_reports_its_row_alone(offline_dome, monkeypatch, metric_reader):
+    m = otel_moderator(monkeypatch, config(token_guard("prompt", limit=1), token_guard("response", limit=100)))
+    verdict = await m.prompt("one two")
+    assert verdict.action == "block"
+    collected(metric_reader)
+    rows = []
+    record = m.metrics._llm_pipeline._set_individual_otel_metrics_entries
+    monkeypatch.setattr(
+        m.metrics._llm_pipeline, "_set_individual_otel_metrics_entries", lambda df: rows.append(record(df))
+    )
+    m.hold_metrics("t1", [verdict])
+    m.release_metrics("t1")  # the prompt stage ends the run
+    m.release_metrics("t1")  # aafter_agent: nothing held, no answer, so no second row
+    await m.drain()
+    assert len(rows) == 1
+    after = collected(metric_reader)
+    assert after["blocked_prompts"] == after["prompt_token_limit_guard_blocked_prompts"] == 1
+    assert after["violation_count"] == 1
+    assert "blocked_responses" not in after  # no response row (gauges keep their last value, counters don't)
+
+
+async def test_a_fail_closed_pass_is_not_counted_as_blocked(offline_dome, monkeypatch, metric_reader):
+    """A failing report guard under block: the dome blocks, the plugin passes, metrics count no block."""
+    import datarobot_dome.guard_executor
+
+    def broken(text, encoding="cl100k_base"):
+        raise OSError("no encoding")
+
+    m = otel_moderator(monkeypatch, config(token_guard("prompt", "report")))
+    offline_dome.setattr(datarobot_dome.guard_executor, "get_token_count", broken)
+    verdict = await m.prompt("hi")
+    assert verdict.action == "pass"
+    assert not verdict.frame[m.blocked_column["prompt"]].any()
+    collected(metric_reader)
+    m.report_metrics([verdict])
+    await m.drain()
+    assert collected(metric_reader)["blocked_prompts"] == 0
+
+
+async def test_close_reports_held_prompts_and_drains(offline_dome, monkeypatch):
+    m = moderator(config(token_guard("prompt", limit=3)))
+    assert m.metrics is not None
+    reports = []
+    monkeypatch.setattr(
+        m.metrics, "report", lambda prescores=(), postscore=None: reports.append((list(prescores), postscore))
+    )
+    m.hold_metrics("t1", [Verdict("pass", frame="p1")])
+    m.hold_metrics("t2", [Verdict("pass", frame="p2")])
+    await m.close()
+    assert reports == [(["p1"], None), (["p2"], None)]
+
+
+async def test_close_gives_up_on_a_stuck_export(offline_dome, monkeypatch, caplog):
+    m = moderator(config(token_guard("prompt", limit=3)))
+    assert m.metrics is not None
+    monkeypatch.setattr(m.metrics, "drain", lambda: asyncio.sleep(10))
+    await m.close(grace=0.01)
+    assert "exports still running after 0.01s at shutdown" in caplog.text
+
+
+async def test_report_metrics_rows(offline_dome, monkeypatch):
+    """Verdict frames go to the reporter, one report per request; a held prompt joins its response."""
+    m = moderator(config(token_guard("prompt", limit=3)))
+    reports = []
+    assert m.metrics is not None
+    monkeypatch.setattr(
+        m.metrics, "report", lambda prescores=(), postscore=None: reports.append((list(prescores), postscore))
+    )
+    m.report_metrics(
+        [Verdict("pass", frame="p1"), Verdict("unavailable", "timed out"), Verdict("pass", frame="p2")],
+        Verdict("pass", frame="r"),
+    )
+    m.hold_metrics("thread", [Verdict("pass", frame="p3")])
+    m.release_metrics("thread", Verdict("pass", frame="r3"))
+    m.release_metrics("other")
+    assert reports == [(["p1", None, "p2"], "r"), (["p3"], "r3"), ([], None)]
+
+
+async def test_a_metrics_failure_only_logs(offline_dome, monkeypatch, caplog):
+    m = otel_moderator(monkeypatch, config(token_guard("prompt", limit=3)))
+    verdict = await m.prompt("hi")
+
+    def down(df):
+        raise ConnectionError("collector down")
+
+    # The reporter records each request; the SDK's periodic reader exports, outside the request.
+    monkeypatch.setattr(m.pipeline._pipeline, "_set_individual_otel_metrics_entries", down)
+    m.report_metrics([verdict])
+    await m.drain()
+    assert "Guard metrics not reported: ConnectionError" in caplog.text
 
 
 # ── the middleware hooks ──
@@ -557,7 +738,7 @@ async def test_lifespan_logs_guards_and_warms_the_token_counter(offline_dome, mo
         pass
     assert warmed == ["warm"]
     assert "prompt guards [Prompt Token Limit], response guards [Response Token Limit]" in caplog.text
-    assert "custom metrics off (no MLOPS_DEPLOYMENT_ID)" in caplog.text
+    assert "guard metrics off (no OTEL_EXPORTER_OTLP_ENDPOINT)" in caplog.text
 
 
 async def test_lifespan_survives_a_failed_warm_up(offline_dome, caplog):
@@ -642,7 +823,7 @@ def test_guardrails_middleware_comes_after_other_plugins_middleware(monkeypatch)
 
 
 async def test_guardrails_memory_calls_per_turn(fake, monkeypatch):
-    """test_loader.test_memory_calls_per_turn (19 calls) with the plugin enabled and every
+    """test_loader.test_memory_calls_per_turn (21 calls) with the plugin enabled and every
     guard passing: before_agent and after_agent are one more super-step each, so one more
     checkpoint (+2 appends) per stage per run."""
     memory = MemoryContext(fake_settings(memory_call_counts=True), transport=fake.transport)
@@ -657,12 +838,12 @@ async def test_guardrails_memory_calls_per_turn(fake, monkeypatch):
     memory.calls.clear()
     with saver.run_scope():
         await graph.ainvoke({"messages": [("user", "time?")]}, CONFIG)
-    assert memory.calls.snapshot()["total"] == 19 + 4
+    assert memory.calls.snapshot()["total"] == 21 + 4
     assert [c[0] for c in fake_moderator.calls] == ["prompt", "response"]
     await memory.aclose()
 
 
-# ── tool stage (POL-1) ──
+# ── tool stage ──
 
 
 def tool_result(text: str = "page text", call_id: str = "c1") -> ToolMessage:

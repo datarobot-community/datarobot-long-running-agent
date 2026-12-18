@@ -25,7 +25,7 @@ when declared ``True``, retries.
   answers the unfinished call with "did not complete". For a call that has an intent, the
   model instead reads either the recorded result or "started, outcome unknown", with the
   key. This changes the model request only, not the graph state or the saved history.
-- **Retries** (RES-1). A call to a tool declared ``replay_safe=True`` is retried up to
+- **Retries**. A call to a tool declared ``replay_safe=True`` is retried up to
   ``RETRIES`` times with backoff, on transient errors only (``transient``): LangChain's
   ``ToolRetryMiddleware``, inside the intent, so one intent and one outcome cover every
   attempt. Unsafe and undeclared tools are never retried. Model calls are not retried here:

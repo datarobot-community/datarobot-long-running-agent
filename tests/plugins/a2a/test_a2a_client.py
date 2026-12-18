@@ -374,7 +374,7 @@ async def test_declined_plain_question_cancels_the_remote_task(services, gateway
     assert stub.canceled == [interrupt.metadata["a2a"]["task_id"]] and len(stub.received) == 1
 
 
-# ── a cancelled run cancels its remote task (DEL-6) ──
+# ── a cancelled run cancels its remote task ──
 async def _cancel_mid_call(s, stub) -> tuple[float, Any]:
     """Start a delegation to a ``stuck`` remote, cancel the run once the remote has the task,
     and return how long the cancel took plus the cancelled run's outcome."""

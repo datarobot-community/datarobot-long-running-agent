@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
+from backend.platform import threads as threads_mod
 from backend.platform.threads import DEFAULT_TITLE, MemoryThreadStore, _join
+from core.storage import RunBusy
 
 ALICE = "user:alice"
 BOB = "user:bob"
@@ -18,6 +23,20 @@ def msg(mid: str, role: str, content: str) -> dict:
 
 TURN_1 = [msg("m1", "user", "Hello there"), msg("m2", "assistant", "Hi!")]
 TURN_2 = [*TURN_1, msg("m3", "user", "And again"), msg("m4", "assistant", "Sure.")]
+
+
+async def test_a_run_whose_thread_another_run_took_over_writes_nothing(memory, fake):
+    """Run x's record read stale and run y took the thread over: x's beat tells x to stop, and
+    neither the beat nor x's end touches y's record."""
+    store = MemoryThreadStore(memory)
+    x = await store.start_run(ALICE, "t1", "x", [msg("m1", "user", "Hi")])
+    [session] = fake.live("//da-thread/")
+    session.metadata["heartbeat_at"] = "2000-01-01T00:00:00+00:00"  # x's process stopped beating
+    await store.start_run(ALICE, "t1", "y", [msg("m2", "user", "Again")])
+    y_record = dict(session.metadata)
+    assert await store.heartbeat(x)
+    await store.finish_run(x, "cancelled")
+    assert session.metadata == y_record
 
 
 async def test_ensure_thread_is_idempotent(memory, fake):
@@ -114,6 +133,64 @@ async def test_rename_survives_a_concurrent_write(memory, fake):
     assert await store.rename(ALICE, "t1", "Mine") is True
     assert fake.statuses[409] == 1
     assert (await store.list_threads(ALICE))[0]["title"] == "Mine"
+
+
+async def test_a_start_that_another_start_beats_to_the_write_is_refused(memory, fake):
+    store, other = MemoryThreadStore(memory), MemoryThreadStore(memory)
+    await store.ensure_thread(ALICE, "t1")
+    fake.before_patch(lambda: other.start_run(ALICE, "t1", "r2", [msg("m2", "user", "Theirs")]))
+    with pytest.raises(RunBusy):  # the conflict's re-read finds the thread busy
+        await store.start_run(ALICE, "t1", "r1", [msg("m1", "user", "Mine")])
+    assert fake.statuses[409] == 1
+    record = await store.run_record(ALICE, "t1")
+    assert record is not None and record["run_id"] == "r2"
+
+
+async def test_a_start_whose_thread_another_start_creates_first_is_refused(memory, fake):
+    store, other = MemoryThreadStore(memory), MemoryThreadStore(memory)
+    fake.before_post(lambda: other.start_run(ALICE, "t1", "r2", [msg("m2", "user", "Theirs")]))
+    with pytest.raises(RunBusy):  # its create adopts the thread the other start made, which is busy
+        await store.start_run(ALICE, "t1", "r1", [msg("m1", "user", "Mine")])
+    record = await store.run_record(ALICE, "t1")
+    assert record is not None and record["run_id"] == "r2"
+
+
+async def test_a_cancel_never_marks_the_run_that_replaced_its_target(memory, fake):
+    store, other = MemoryThreadStore(memory), MemoryThreadStore(memory)
+    first = await store.start_run(ALICE, "t1", "r1", [msg("m1", "user", "Hi")])
+
+    async def replace() -> None:  # r1 ends and r2 starts between the cancel's read and its PATCH
+        await store.finish_run(first, "completed")
+        await store.start_run(ALICE, "t1", "r2", [msg("m2", "user", "Next")])
+
+    fake.before_patch(replace)
+    assert await other.request_cancel(ALICE, "t1") is False
+    assert fake.live("//da-thread/")[0].metadata["cancel_run_id"] == ""
+
+
+async def test_a_cancel_on_a_thread_deleted_meanwhile_finds_no_run(memory, fake):
+    store = MemoryThreadStore(memory)
+    await store.start_run(ALICE, "t1", "r1", [msg("m1", "user", "Hi")])
+    fake.before_patch(lambda: store.delete(ALICE, "t1"))  # between the cancel's read and its PATCH
+    assert await MemoryThreadStore(memory).request_cancel(ALICE, "t1") is False
+
+
+async def test_a_start_takes_a_stale_record_over(memory, monkeypatch):
+    store, other = MemoryThreadStore(memory), MemoryThreadStore(memory)  # other: another process
+    await store.start_run(ALICE, "t1", "r1", [msg("m1", "user", "One")])
+    monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 0.001)
+    await asyncio.sleep(0.01)  # the first run went quiet
+    await other.start_run(ALICE, "t1", "r2", [msg("m2", "user", "Two")])
+    record = await store.run_record(ALICE, "t1")
+    assert record is not None and record["run_id"] == "r2"
+
+
+async def test_a_cancel_needs_a_fresh_record(memory, monkeypatch):
+    store = MemoryThreadStore(memory)
+    await store.start_run(ALICE, "t1", "r1", [msg("m1", "user", "Hi")])
+    monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 0.001)
+    await asyncio.sleep(0.01)  # the record reads stale: its replica likely died
+    assert await store.request_cancel(ALICE, "t1") is False
 
 
 async def test_interrupt_round_trip(memory):

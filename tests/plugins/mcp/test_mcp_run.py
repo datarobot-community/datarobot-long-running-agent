@@ -182,7 +182,7 @@ async def test_concurrent_callers_send_their_own_headers(rig, source):
         bob = Caller("bob", "user:b", headers={"x-datarobot-datarobot-access-token": "tok-bob"})
     async with started(rig, *extra, **overrides) as services:
         results = await asyncio.gather(
-            *(run(services, f"t-{c.user}", c.user, caller=c) for c in (alice, bob) for _ in range(2))
+            *(run(services, f"t-{c.user}-{i}", c.user, caller=c) for c in (alice, bob) for i in range(2))
         )
     assert all(r.finished for r in results)
     calls = rig.stub.calls(QUERY)

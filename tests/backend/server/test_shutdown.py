@@ -47,7 +47,7 @@ async def rig(fake, monkeypatch):
 async def test_shutdown_interrupts_live_runs_and_takes_no_new_ones(rig):
     rig.gateway.script(stall_mid_stream("Partial"))
     services = rig.services()
-    live = services.runner.live.start(CALLER, _input("t1"))
+    live = await services.runner.live.start(CALLER, _input("t1"))
     stream = live.attach()
     async for event in stream:
         if event.type == EventType.TEXT_MESSAGE_CONTENT:
@@ -57,7 +57,7 @@ async def test_shutdown_interrupts_live_runs_and_takes_no_new_ones(rig):
     async for _ in stream:  # the attached stream ends
         pass
     with pytest.raises(ShuttingDown):
-        services.runner.live.start(CALLER, _input("t2"))
+        await services.runner.live.start(CALLER, _input("t2"))
     await services.runner.live.aclose()
     assert (await services.threads.run_record(CALLER.scope, "t1"))["status"] == "interrupted"
     # Every event the run produced is in its log, for readers on other replicas.

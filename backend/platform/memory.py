@@ -71,7 +71,7 @@ class ThreadSession(DRSession):
     # The run record: the thread's latest run, written at submission and kept current.
     status: str = ""  # running | completed | paused | error | cancelled | interrupted
     run_id: str = ""
-    owner: str = ""  # the caller scope that owns the run (TEN-1)
+    owner: str = ""  # the caller scope that owns the run
     started_at: str = ""
     heartbeat_at: str = ""
     finished_at: str = ""
@@ -79,8 +79,9 @@ class ThreadSession(DRSession):
     resumed: list[dict[str, Any]] | None = None  # a resume's answers: interruptId and status
     agent_version: str = ""  # the agent version the run started under (backend.server.run_version)
     version_mismatch: dict[str, str] | None = None  # {"from", "to"}: resumed under another version
-    # W3C traceparent of the durable run's first segment, kept across pauses (OBS-2).
+    # W3C traceparent of the durable run's first segment, kept across pauses.
     trace_origin: str = ""
+    cancel_run_id: str = ""  # the run a cancel from any replica asked to stop (request_cancel)
 
 
 class ThreadMessage(DREvent, session=ThreadSession):
@@ -258,6 +259,17 @@ class CallCounter(Counter[str]):
         return {"total": self.total(), "by_endpoint": dict(sorted(self.items()))}
 
 
+def _app_token_hook(settings: Settings) -> Callable[[httpx.Request], Awaitable[None]]:
+    """Sets ``Settings.app_token`` on each request, over the token the SDK client was made with.
+    A request hook, not ``httpx.Auth``: the SDK sends every request with ``auth=None``, which
+    turns client auth off."""
+
+    async def hook(request: httpx.Request) -> None:
+        request.headers["Authorization"] = f"Bearer {settings.app_token}"
+
+    return hook
+
+
 class MemoryContext:
     """Owns the Memory Service client and the app's memory space for the process lifetime."""
 
@@ -272,6 +284,7 @@ class MemoryContext:
         self.calls: CallCounter | None = CallCounter() if settings.memory_call_counts else None
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=30.0)
         self._http = httpx.AsyncClient(
+            event_hooks={"request": [_app_token_hook(settings)]},
             timeout=30.0,
             cookies=http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])),
             transport=RetryTransport(
@@ -286,7 +299,7 @@ class MemoryContext:
             ),
         )
         self.client = DRMemoryServiceClient(
-            endpoint=settings.enclave_endpoint, api_token=settings.datarobot_api_token, http_client=self._http
+            endpoint=settings.enclave_endpoint, api_token=settings.app_token, http_client=self._http
         )
         self._space: DRMemorySpace | None = None
 

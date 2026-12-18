@@ -79,7 +79,7 @@ class OAuthConfig(Section):
     providers: Annotated[dict[str, OAuthProvider], named()] = Field(default_factory=dict)
     # The callback URL sent to the provider; default: <public app URL>/api/oauth/callback.
     redirect_uri: str | None = None
-    # The example list_github_repos tool, with a github provider, calling github_api_url.
+    # The example tools of the github, google and box providers; list_github_repos calls github_api_url.
     example_tools: bool = False
     github_api_url: str = Field("https://api.github.com", json_schema_extra=env("GITHUB_API_URL"))
 

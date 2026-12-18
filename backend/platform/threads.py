@@ -19,7 +19,7 @@ from typing import Any, cast
 
 from datarobot.application_utils.persistence import SYSTEM_PARTICIPANT, DRMemoryNotFoundError
 
-from core.storage import Parked, RunRecord, VersionMismatch
+from core.storage import Parked, RunBusy, RunRecord, VersionMismatch
 
 from .memory import (
     MemoryContext,
@@ -41,10 +41,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TITLE = "New chat"
 _PREVIEW_CHARS = 2_000
-# A live run refreshes ``heartbeat_at`` this often; a ``running`` record whose heartbeat is
-# older than STALE_AFTER intervals reads as ``stale`` (its process likely died).
-HEARTBEAT_SECONDS = 15.0
-STALE_AFTER = 3
+# A live run refreshes ``heartbeat_at`` this often, and sees a cancel mark at the latest one beat
+# later; a ``running`` record whose heartbeat is older than STALE_AFTER intervals reads as
+# ``stale`` (its process likely died).
+HEARTBEAT_SECONDS = 5.0
+STALE_AFTER = 9
 
 
 def thread_key(scope: str, thread_id: str) -> str:
@@ -142,8 +143,8 @@ def _parked(session: ThreadSession, now: datetime) -> Parked:
 def run_status(session: ThreadSession, now: datetime | None = None) -> str | None:
     """The record's status, with ``stale`` for a ``running`` run whose heartbeat has lapsed.
 
-    ``stale`` means the process stopped refreshing the record, not that the run failed;
-    nothing acts on it (a sweeper is the platform's part).
+    ``stale`` means the process stopped refreshing the record, not that the run failed.
+    Only the next start acts on it, taking the thread over (a sweeper is the platform's part).
     """
     if session.status != "running":
         return session.status or None
@@ -171,6 +172,13 @@ def run_view(session: ThreadSession) -> dict[str, Any]:
         "agent_version": session.agent_version or None,
         "version_mismatch": session.version_mismatch,
     }
+
+
+class _Unchanged(Exception):
+    """Raised by a ``cas_patch`` update function to write nothing; carries the session it read."""
+
+    def __init__(self, session: ThreadSession) -> None:
+        self.session = session
 
 
 def _input_message(messages: list[dict[str, Any]], known: list[str]) -> dict[str, Any] | None:
@@ -208,6 +216,31 @@ class MemoryThreadStore:
     async def _patch(self, scope: str, thread_id: str, session: ThreadSession, **fields: Any) -> ThreadSession:
         return await cas_patch(session, lambda: self._find(scope, thread_id), fields)
 
+    async def _patch_run(self, run: MemoryRun, session: ThreadSession, **fields: Any) -> ThreadSession | None:
+        """Patch ``run``'s record; None, writing nothing, when the thread was deleted or another run
+        holds the record (it took a stale record over, or started after this run's end and a
+        retried end write re-read it)."""
+
+        def own(current: ThreadSession) -> dict[str, Any]:
+            if (current.run_id, current.started_at) != (run.run_id, session.started_at):
+                raise _Unchanged(current)
+            return fields
+
+        try:
+            run.session = await cas_patch(session, lambda: self._find(run.scope, run.thread_id), own)
+        except _Unchanged as other:
+            logger.warning(
+                "Run %s on thread %s: run %s holds the record, not written",
+                run.run_id,
+                run.thread_id,
+                other.session.run_id,
+            )
+            return None
+        except DRMemoryNotFoundError:
+            logger.warning("Run %s on thread %s: the thread was deleted, not written", run.run_id, run.thread_id)
+            return None
+        return run.session
+
     async def start_run(
         self,
         scope: str,
@@ -220,7 +253,7 @@ class MemoryThreadStore:
         refuse_mismatch: bool = False,
         trace_origin: str = "",
     ) -> MemoryRun:
-        """Record a run at submission, before the agent starts (ASY-2, ASY-6, TEN-1).
+        """Record a run at submission, before the agent starts.
 
         Sets the record to ``running`` and posts the run's new user message as a message
         event, so accepted input is durable before the first checkpoint. The end ``save``
@@ -228,11 +261,16 @@ class MemoryThreadStore:
         answers (``resumed``) go into the record instead.
 
         ``version`` is the agent version the run starts under. On a thread paused under
-        another version the record gets ``version_mismatch`` (RES-9, POL-5), or, with
+        another version the record gets ``version_mismatch``, or, with
         ``refuse_mismatch``, ``VersionMismatch`` is raised and nothing is written.
 
+        While the record is ``running`` (not stale), ``RunBusy`` is raised and nothing is
+        written. The check runs on every read the record write is based on, the adopted
+        session of a create that lost to another included, so of concurrent starts on any
+        replica exactly one wins.
+
         ``trace_origin`` is the run's traceparent. A resume of a paused thread keeps the
-        stored one instead, so it names the durable run's first segment (OBS-2), and the
+        stored one instead, so it names the durable run's first segment, and the
         returned record's ``parked`` says what the thread was waiting on.
         """
         started = datetime.now(UTC)
@@ -248,6 +286,7 @@ class MemoryThreadStore:
             "resumed": resumed,
             "agent_version": version,
             "version_mismatch": None,
+            "cancel_run_id": "",  # an ended run's mark is spent: a run reusing its id isn't stopped
         }
         session = await self._find(scope, thread_id)
         if (
@@ -264,13 +303,35 @@ class MemoryThreadStore:
         new = _input_message(messages, session.message_order if session else [])
         stored: dict[str, ThreadMessage] | None = None
         created = False
+
+        def claim(current: ThreadSession) -> dict[str, Any]:
+            if (current.run_id, current.started_at) == (run_id, now):
+                raise _Unchanged(current)  # this call's own write: a PATCH that applied, then was retried
+            if run_status(current) == "running":
+                raise RunBusy(thread_id)
+            return record
+
         if session is None:
             title = _title_from([new] if new else []) or DEFAULT_TITLE
             session, created = await self._create(scope, thread_id, title=title, **record)
         if not created:
-            session = await self._patch(scope, thread_id, session, **record)
+            try:
+                session = await cas_patch(session, lambda: self._find(scope, thread_id), claim)
+            except _Unchanged as own:
+                session = own.session
         if new is not None:
-            posted = await ThreadMessage.post_batch(session=session, events=[_new_event(str(new["id"]), new)])
+            try:
+                posted = await ThreadMessage.post_batch(session=session, events=[_new_event(str(new["id"]), new)])
+            except Exception as exc:
+                # No run will end this record: end it here, or the thread reads busy until stale.
+                try:
+                    run = MemoryRun(scope, thread_id, run_id, session=session)
+                    await self._patch_run(
+                        run, session, status="error", error_type=type(exc).__name__, finished_at=_now()
+                    )
+                except Exception as end:  # the post's error is the one to raise
+                    logger.warning("Run record on thread %s not ended: %s", thread_id, type(end).__name__)
+                raise
             if created:
                 stored = {e.message_id: e for e in cast(list[ThreadMessage], posted)}
         elif created:
@@ -283,18 +344,39 @@ class MemoryThreadStore:
             raise TypeError("not a run record from this store")
         return run, run.session
 
-    async def heartbeat(self, run: RunRecord) -> None:
-        """Refresh the record's ``heartbeat_at``, so a reader can tell running from stale."""
+    async def heartbeat(self, run: RunRecord) -> bool:
+        """Refresh the record's ``heartbeat_at``, so a reader can tell running from stale. True
+        when the record asks this run to stop, holds another run or is gone."""
         run, session = self._own(run)
-        run.session = await self._patch(run.scope, run.thread_id, session, heartbeat_at=_now())
+        # A cancel mark bumps the record's version, so it arrives through this patch's conflict re-read.
+        patched = await self._patch_run(run, session, heartbeat_at=_now())
+        # None: the thread is gone or taken over. A run without an id has no mark to read.
+        return patched is None or (run.run_id != "" and patched.cancel_run_id == run.run_id)
+
+    async def request_cancel(self, scope: str, thread_id: str, run_id: str = "") -> bool:
+        """Mark ``run_id`` (default: the run the record shows) to stop, if the record holds it
+        and it is still ``running``. Checked on every read the mark is based on, so a run that
+        replaced the target meanwhile is never marked."""
+        session = await self._find(scope, thread_id)
+        if session is None or not (target := run_id or session.run_id):  # no thread, or a run without an id
+            return False
+
+        def mark(current: ThreadSession) -> dict[str, Any]:
+            if current.run_id != target or run_status(current) != "running":
+                raise _Unchanged(current)  # another run, or that run is over
+            return {"cancel_run_id": target}
+
+        try:
+            await cas_patch(session, lambda: self._find(scope, thread_id), mark)
+        except _Unchanged, DRMemoryNotFoundError:  # not that run, or the thread was deleted meanwhile
+            return False
+        return True
 
     async def finish_run(self, run: RunRecord, status: str, error_type: str = "") -> None:
         """End the record without a history save: ``error``, ``cancelled``, or a finished run
         whose save failed. ``error_type`` is an exception type or error code, never a message."""
         run, session = self._own(run)
-        run.session = await self._patch(
-            run.scope, run.thread_id, session, status=status, error_type=error_type, finished_at=_now()
-        )
+        await self._patch_run(run, session, status=status, error_type=error_type, finished_at=_now())
 
     async def append_events(self, run: RunRecord, events: list[dict[str, Any]]) -> None:
         run, _ = self._own(run)
@@ -412,7 +494,10 @@ class MemoryThreadStore:
         fields: dict[str, Any] = {"message_order": order, "interrupt": interrupt, "updated_at": _now(), **finish}
         if session.title in ("", DEFAULT_TITLE) and (title := _title_from(messages)):
             fields["title"] = title
-        await self._patch(scope, thread_id, session, **fields)
+        if run is not None:
+            await self._patch_run(run, session, **fields)
+        else:
+            await self._patch(scope, thread_id, session, **fields)
         logger.debug(
             "Saved thread %s: %d posted, %d patched, %d messages total",
             thread_id,

@@ -118,7 +118,7 @@ def test_recall_is_one_node_and_private_state():
 
 
 async def test_a_replay_reuses_the_recorded_recall():
-    """CTX-2: another replica (a fresh middleware) resuming from the checkpoint uses the recorded
+    """Another replica (a fresh middleware) resuming from the checkpoint uses the recorded
     block, even though mem0 would now return something else, and doesn't search."""
     m, gateway, _ = make()
     gateway.seed(A, "app", "Favorite color is teal")

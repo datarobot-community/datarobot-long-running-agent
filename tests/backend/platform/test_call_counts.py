@@ -13,7 +13,8 @@ from tests.conftest import fake_settings
 async def test_default_client_is_unchanged(fake):
     memory = MemoryContext(fake_settings())
     assert memory.calls is None
-    assert memory._http.event_hooks == {"request": [], "response": []}
+    hooks = memory._http.event_hooks
+    assert hooks["response"] == [] and [h.__qualname__ for h in hooks["request"]] == ["_app_token_hook.<locals>.hook"]
     assert memory._http._transport.__class__.__name__ != "MockTransport"
     await memory.aclose()
 

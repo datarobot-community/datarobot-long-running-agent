@@ -78,6 +78,13 @@ class VersionMismatch(Exception):
         self.recorded, self.current = recorded, current
 
 
+class RunBusy(Exception):
+    """A start on a thread whose latest run is still running, here or on another replica."""
+
+    def __init__(self, thread_id: str) -> None:
+        super().__init__(f"thread {thread_id} already has a run in progress")
+
+
 class ThreadStore(Protocol):
     """Threads per user scope: the latest run's record, its event log, and the chat history as
     AG-UI messages.
@@ -104,10 +111,24 @@ class ThreadStore(Protocol):
         trace_origin: str = "",
     ) -> RunRecord:
         """Record the run as ``running`` and store its new user message, before the agent
-        starts. With ``refuse_mismatch``, raise ``VersionMismatch`` and write nothing."""
+        starts. With ``refuse_mismatch``, raise ``VersionMismatch`` and write nothing.
+
+        While the thread's record is ``running`` (not stale), raise ``RunBusy`` and write
+        nothing: of concurrent starts on one thread, from any process, exactly one wins."""
         ...
 
-    async def heartbeat(self, run: RunRecord) -> None: ...
+    async def heartbeat(self, run: RunRecord) -> bool:
+        """Refresh the record, so a reader can tell running from stale. True when the record
+        asks this run to stop (``request_cancel``), holds another run or is gone (the thread was
+        deleted). A run's writes (this, ``finish_run``, its ``save``) never touch a record that
+        holds another run."""
+        ...
+
+    async def request_cancel(self, scope: str, thread_id: str, run_id: str = "") -> bool:
+        """Ask the thread's run to stop, from any process: True when the record is ``running``
+        (not stale) and holds ``run_id`` (default: the run it shows). False otherwise: no run yet,
+        another run, or that run is over."""
+        ...
 
     async def finish_run(self, run: RunRecord, status: str, error_type: str = "") -> None:
         """End the record without a history save. ``error_type`` is a type or code, never a message."""

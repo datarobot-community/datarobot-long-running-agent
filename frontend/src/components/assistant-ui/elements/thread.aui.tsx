@@ -33,7 +33,6 @@ import {
 import { TooltipIconButton } from "@/components/assistant-ui/elements/tooltip-icon-button";
 import { Button } from "@/components/ui/button";
 import { agent } from "@/lib/agent";
-import { api } from "@/lib/api";
 import { useMemoryRecall } from "@/lib/memory-recall";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAgUiInterrupts } from "@assistant-ui/react-ag-ui";
@@ -508,8 +507,8 @@ const Composer: FC<{ autoFocus: boolean }> = ({ autoFocus }) => {
 };
 
 // Stop cancels the run on the server; the runtime itself only stops following it.
-// A 404 means the run already ended.
-const stopRun = () => void api.cancelRun(agent.threadId!).catch(() => {});
+// A 404 that outlasts the retries means the run already ended.
+const stopRun = () => void agent.stop().catch(() => {});
 
 const ComposerAction: FC = () => {
   const interceptSend = useInterceptSend();

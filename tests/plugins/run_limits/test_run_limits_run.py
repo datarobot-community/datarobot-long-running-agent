@@ -82,7 +82,7 @@ async def test_the_next_message_is_a_new_run_with_a_fresh_budget(rig):
 
 
 async def test_the_budget_survives_an_approval_pause_on_another_replica(rig):
-    """BUD-4: two model calls before the pause, one after it on a fresh replica, then the
+    """Two model calls before the pause, one after it on a fresh replica, then the
     ceiling of three stops the run. A count that reset on resume would let it go on."""
     a = services(rig, model_calls=3)
     rig.gateway.script(tool_call(*TIME), tool_call(*SEND, call_id="call_2"))

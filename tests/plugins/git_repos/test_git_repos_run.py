@@ -235,7 +235,7 @@ async def test_no_token_and_a_private_repo_reports_the_missing_credential(rig, m
 
 
 async def test_wrong_token_retried_once_then_rejected(rig, monkeypatch, caplog, spans):
-    monkeypatch.setenv("GITHUB_ACCESS_TOKEN", "ghp_wrongWRONGwrong0123456789")
+    monkeypatch.setenv("GITHUB_ACCESS_TOKEN", "ghp_wrongWRONGwrong0123456789")  # gitleaks:allow
     with caplog.at_level(logging.DEBUG):
         r = results(await go(rig, tool_call("clone_repo", {"repo": "acme/widgets"}, "c1"), ok("rejected")))
     assert "The github credential was rejected" in r["c1"]

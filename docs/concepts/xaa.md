@@ -329,7 +329,7 @@ gets an error result, and the next one exchanges again.
 
 ## Limitations
 
-- An exchanged token lives up to a minute after the call that needed it, not "no token cached
-  beyond the call" (IDN-7). `CREDENTIAL_CACHE_SECONDS=0` exchanges on every call: two Okta
+- An exchanged token lives up to a minute after the call that needed it; it is not
+  dropped when the call ends. `CREDENTIAL_CACHE_SECONDS=0` exchanges on every call: two Okta
   requests with `http`, six with the SDK (two discoveries, two JWKS fetches, two token posts).
 - The okta-client-python calls time out after 30 seconds each, like the `http` ones.

@@ -77,12 +77,13 @@ COMPLETION = "gen_ai.completion"
 # Not semconv: true when the agent's model calls go through the DataRobot LLM Gateway, false for
 # an LLM workload or LLM_BASE_URL.
 LLM_GATEWAY = "datarobot.llm_gateway"
-# Not semconv: a run that pauses and resumes (OBS-2). Each segment is its own trace; a
+# Not semconv: a run that pauses and resumes. Each segment is its own trace; a
 # resume links to the first segment's invoke_agent span.
 RUN_PARKED = "agent.run.parked"  # interrupt reasons a segment ended paused on
 RUN_RESUMED = "agent.run.resumed"
 RUN_PARKED_SECONDS = "agent.run.parked_seconds"
 RUN_LINK = "agent.run.link"  # on the link: "resume"
+RUN_REFUSED = "agent.run.refused"  # a start refused as busy: it never ran
 # A run tag: chat model and tool runs carrying it get no span (e.g. a fake model that only
 # relays text into the event stream). Pass it as ``config={"tags": [UNTRACED_TAG]}``. Plugins,
 # which may not import backend, use the string itself.

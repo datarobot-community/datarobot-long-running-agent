@@ -11,7 +11,7 @@ and the [DataRobot agent skills](https://github.com/datarobot-oss/datarobot-agen
 
 Deploying needs the `dr` CLI, Pulumi and DataRobot credentials.
 
-- `dr` CLI 0.22.0 or later, with `DATAROBOT_CLI_FEATURE_WORKLOAD=true`.
+- `dr` CLI 0.26.0 or later, with `DATAROBOT_CLI_FEATURE_WORKLOAD=true`.
 - `DATAROBOT_ENDPOINT` in the `/api/v2` form, such as `https://app.datarobot.com/api/v2`, and
   `DATAROBOT_API_TOKEN` ([API keys](https://docs.datarobot.com/en/docs/platform/acct-settings/api-key-mgmt.html)),
   or a `dr auth login`.
@@ -26,8 +26,8 @@ manifest and the working tree with what is running. It rebuilds when code change
 the workload when an env var, probe or sizing changed.
 
 Before your first deploy, rename `my-agent` in `.datarobot.yaml`: the workload name and the
-artifact name. `task deploy` writes `useCaseId` and `MEMORY_SPACE_ID` into the file from the
-Pulumi stack.
+artifact name. Ids such as `useCaseId` and `MEMORY_SPACE_ID` stay `$NAME` references in the
+file: `task deploy` sets them from the Pulumi stack, and `dr workload up` fills them in.
 
 ### Env vars
 
@@ -36,15 +36,18 @@ Env-var settings reach the workload through the manifest. `workflow.yaml` is in 
 
 - Add settings from [Configuration](../reference/configuration.md) as `environmentVars` entries.
 - Write `source: string` on every literal entry, as the committed ones do.
-- The `api-key` source injects `DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN`.
+- The platform injects `DATAROBOT_ENDPOINT`. The `api-key` source injects `DATAROBOT_API_TOKEN`.
+- An Agent Runtime Grid has no API keys: Workload API skips the `api-key` entry there, and the app
+  calls DataRobot as its workload ([Workload identity](../concepts/workload-identity.md)).
 - A `dr-credential` source injects a DataRobot credential, which the `env` credential resolver
   reads (see [Credentials](credentials.md#env)).
-- `SESSION_SECRET_KEY` comes from `.env`: `task deploy` stores it as a DataRobot credential and
-  writes a `dr-credential:<id>/apiToken` reference into the infra outputs block, never the key.
-- The lines between `# >>> infra outputs` and `# <<< infra outputs` belong to `task deploy`,
-  which rewrites them from the Pulumi stack on every deploy. Don't edit them, and don't declare
-  those names elsewhere (see [Resources](../concepts/resources.md#passing-a-new-resource-to-the-app)).
-- So do the lines between `# >>> infra routes` and `# <<< infra routes`
+- A `$NAME` or `${NAME}` value is read from the environment of `dr workload up` (dr 0.26.0 or
+  later): the stack's outputs from `task deploy`, and `.env`. An unset one fails the deploy;
+  `${NAME:-}` sends an empty value instead, which the app reads as unset. `$$` is a literal `$`.
+- `SESSION_SECRET_KEY` comes from `.env`: `task deploy` stores it as a DataRobot credential, and
+  the entry reads a `dr-credential:<id>/apiToken` reference to it, never the key.
+- To pass a new stack output, see [Resources](../concepts/resources.md#passing-a-new-resource-to-the-app).
+- The lines between `# >>> infra routes` and `# <<< infra routes` belong to `task deploy`
   (see [A public agent card](#optional-a-public-agent-card)).
 
 ## Deploy
@@ -144,6 +147,25 @@ Things to know before you switch:
 - **A rejected card leaves no trace.** If the registry rejects the card (it validates against
   A2A 0.3), there's no row, and the workload shows no error. Keep `a2a.skills` small: the card
   must stay under 20 KiB. See the [A2A plugin](../../plugins/a2a/README.md#server).
+
+### On the Agent Runtime Grid
+
+The grid has no monolith: its registry is the agent-discovery service, which the Workload API
+registers cards with as above, and which the gateway serves at `/api/v2/discovery/agentCards/`.
+Subagents looked up by `registry` (`a2a.agents.<name>.registry`) ask `DATAROBOT_ENDPOINT` +
+`/agentCards/` by default, which the grid serves only when agent-discovery also claims that path
+(its chart's `apiGateway.claimAgentCardsPath`). Otherwise set the path in `.env`; local runs read
+it from there, and `task deploy` passes it to the workload (`.datarobot.yaml` lists it as
+`${AGENT_CARD_REGISTRY_PATH:-}`):
+
+```bash
+AGENT_CARD_REGISTRY_PATH=/discovery/agentCards/
+```
+
+The other `AGENT_CARD_REGISTRY_*` settings reach the workload only if you add an entry for them to
+`.datarobot.yaml` the same way.
+
+To check the row there, use the same path: `"$DATAROBOT_ENDPOINT/discovery/agentCards/?workloadIds=<workload id>"`.
 
 ## Optional: a public agent card
 

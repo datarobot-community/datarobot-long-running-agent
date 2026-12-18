@@ -3,7 +3,7 @@ name = "evaluations"
 version = "11.10.0"
 description = "Batch evaluation framework for DataRobot agents using NeMo Evaluator"
 readme = "README.md"
-requires-python = ">=3.11, <3.14"
+requires-python = ">=3.11"
 dependencies = [
     "litellm",
     "pyyaml>=6.0.4",
@@ -15,7 +15,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=6.0.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
 ]
 
 # -----------------------------------------------------------------------

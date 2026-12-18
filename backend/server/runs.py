@@ -20,7 +20,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import TypeAdapter
 
 from core.hooks import EventFilter
-from core.storage import CheckpointStore, RunRecord, ThreadStore, VersionMismatch
+from core.storage import CheckpointStore, RunBusy, RunRecord, ThreadStore, VersionMismatch
 
 from ..platform import telemetry, tracing
 from ..platform import threads as thread_store
@@ -95,6 +95,7 @@ class AgentRunner:
         load or resume another user's thread by guessing its id. Events carry the public
         thread id. The run is recorded on the thread before the agent starts, and the chat
         history is saved (and the record finished) before ``RUN_FINISHED`` is yielded.
+        ``RunBusy`` is raised before any event while the thread's run is live on any replica.
         """
         public_id = input_data.thread_id
         graph_id = thread_key(caller.scope, public_id)
@@ -104,6 +105,7 @@ class AgentRunner:
         first_token = False
         last_event: str | None = None
         error_type: str | None = "cancelled"
+        refused = False  # refused as busy at its start: counted as started, never as succeeded or failed
         telemetry.runs_started.add(1)
         telemetry.runs_active.add(1)
         # gen_ai.conversation.id is the public thread id, never the scoped graph id.
@@ -136,6 +138,9 @@ class AgentRunner:
                         error_type = "run_error"
                     last_event = event.type.value
                     yield event
+        except RunBusy:
+            refused = True
+            raise
         except Exception as exc:
             error_type = type(exc).__name__
             raise
@@ -145,23 +150,26 @@ class AgentRunner:
             genai.close()
             if completion:
                 span.set_attribute(tracing.COMPLETION, "".join(completion))
-            tracing.finish_invoke_agent(span, error_type)
-            elapsed = time.perf_counter() - started
-            outcome = "success" if error_type is None else "error"
-            telemetry.run_duration.record(elapsed, {"outcome": outcome})
-            if error_type is not None:
-                logger.warning(
-                    "Run %s on thread %s ended without RUN_FINISHED (%s) after %.1fs; last event %s",
-                    input_data.run_id,
-                    public_id,
-                    error_type,
-                    elapsed,
-                    last_event,
-                )
-            if error_type is None:
-                telemetry.runs_succeeded.add(1)
-            else:
-                telemetry.runs_failed.add(1, {tracing.ERROR_TYPE: error_type})
+            if refused:  # the chat UI resends a 409, so refusals can outnumber runs in traces
+                span.set_attribute(tracing.RUN_REFUSED, True)
+            tracing.finish_invoke_agent(span, None if refused else error_type)
+            if not refused:
+                elapsed = time.perf_counter() - started
+                outcome = "success" if error_type is None else "error"
+                telemetry.run_duration.record(elapsed, {"outcome": outcome})
+                if error_type is not None:
+                    logger.warning(
+                        "Run %s on thread %s ended without RUN_FINISHED (%s) after %.1fs; last event %s",
+                        input_data.run_id,
+                        public_id,
+                        error_type,
+                        elapsed,
+                        last_event,
+                    )
+                if error_type is None:
+                    telemetry.runs_succeeded.add(1)
+                else:
+                    telemetry.runs_failed.add(1, {tracing.ERROR_TYPE: error_type})
 
     async def _start(self, caller: Caller, input_data: RunAgentInput, span: Any) -> RunRecord:
         messages = [m.model_dump(mode="json", by_alias=True, exclude_none=True) for m in input_data.messages]
@@ -203,22 +211,36 @@ class AgentRunner:
         span: Any,
     ) -> AsyncGenerator[BaseEvent]:
         public_id = input_data.thread_id
+        # A cancel or shutdown during the start write waits for it, through any number of
+        # cancels, so a record it wrote is ended below instead of left running.
+        start = asyncio.ensure_future(self._start(caller, input_data, span))
+        cancelled = await _wait_through_cancel(start)
+        # A refusal stays RunBusy (raised below) even when stopped meanwhile: not a failure.
+        if cancelled and (exc := start.exception()) is not None and not isinstance(exc, RunBusy):
+            logger.warning(
+                "Run %s on thread %s stopped while its start failed: %s",
+                input_data.run_id,
+                public_id,
+                type(exc).__name__,
+            )
+            raise asyncio.CancelledError  # a failed start leaves no record to end
         try:
-            record = await self._start(caller, input_data, span)
+            record = start.result()
         except VersionMismatch as exc:
-            # RES-9/POL-5 with RUN_VERSION_MISMATCH=refuse: the thread stays paused, untouched.
+            # RUN_VERSION_MISMATCH=refuse: the thread stays paused, untouched.
             logger.warning("Refused run %s on thread %s: %s", input_data.run_id, public_id, exc)
             yield RunErrorEvent(
                 message="This conversation was paused under a different version of the agent and can't be resumed.",
                 code="RUN_VERSION_MISMATCH",
             )
             return
+        except RunBusy:
+            raise  # the transport answers it before any event (409 over AG-UI)
         except Exception:
-            # Accepted input must be durable before the agent runs (ASY-6): no record, no run.
+            # Accepted input must be durable before the agent runs: no record, no run.
             logger.exception("Failed to record run %s on thread %s", input_data.run_id, public_id)
             yield RunErrorEvent(message="The run could not be recorded; try again.", code="RUN_RECORD_FAILED")
             return
-        await self._tokens(caller, public_id, keep=True)
         messages: list[dict[str, Any]] | None = None
         # Attributed subagent runs, by subagent_run_id: the history mirror records which
         # tool call each run answers, so a reloaded thread can nest its messages there.
@@ -227,9 +249,13 @@ class AgentRunner:
         # RUN_FINISHED or RUN_ERROR was cancelled (client disconnect, shutdown).
         status, error_code = "cancelled", ""
         ended = ""  # the outcome, kept because status is "" once the history save ends the record
-        heartbeat = asyncio.create_task(self._heartbeat(record))
+        ending = asyncio.Event()  # set at RUN_FINISHED: a cancel mark no longer stops the history save
+        heartbeat = asyncio.create_task(self._heartbeat(record, asyncio.current_task(), ending))
         log = EventLog(self.threads, record)
-        try:
+        try:  # opens right after the start: a stop from here on ends the record
+            if cancelled:
+                raise asyncio.CancelledError
+            await self._tokens(caller, public_id, keep=True)
             async for event in self._filtered(agent.run(run_input), run_input):
                 if getattr(event, "thread_id", None) == graph_id:
                     event = event.model_copy(update={"thread_id": public_id})
@@ -244,6 +270,7 @@ class AgentRunner:
                 elif event.type == EventType.MESSAGES_SNAPSHOT:
                     messages = [_with_subagent(m, subagents) for m in event.messages]
                 elif event.type == EventType.RUN_FINISHED:
+                    ending.set()  # the run's work is done: a cancel its beats read from here on is too late
                     outcome = getattr(event, "outcome", None)
                     interrupts = getattr(outcome, "interrupts", None)
                     pending = [i.model_dump(mode="json", by_alias=True, exclude_none=True) for i in interrupts or []]
@@ -253,7 +280,6 @@ class AgentRunner:
                         for reason in reasons:
                             telemetry.runs_parked.add(1, {"reason": reason})
                     if messages is not None:
-                        await _stop(heartbeat)  # one writer on the session from here on
                         await log.close()  # every event is in the log before the record ends
                         try:
                             with telemetry.timed_persistence("thread_save"):
@@ -269,12 +295,12 @@ class AgentRunner:
             status, error_code = "error", type(exc).__name__
             raise
         finally:
-            await _stop(heartbeat)
+            ending.set()
             if status == "cancelled" and self.live.closing:
                 status = "interrupted"  # stopped by the shutdown, not by the user
-            await self._finish(record, log, status, error_code)
+            await self._finish(record, log, heartbeat, status, error_code)
             if (ended or status) in ("completed", "error", "cancelled"):
-                try:  # shielded like _finish, so a second cancel still drops the tokens
+                try:  # shielded, so a second cancel still drops the tokens
                     await asyncio.shield(self._tokens(caller, public_id, keep=False))
                 except asyncio.CancelledError:
                     pass
@@ -300,29 +326,39 @@ class AgentRunner:
             events = wrap(run_input, events)
         return events
 
-    async def _heartbeat(self, record: RunRecord) -> None:
+    async def _heartbeat(self, record: RunRecord, run: asyncio.Task[Any] | None, ending: asyncio.Event) -> None:
+        """Keep the record fresh, and stop ``run`` (the task driving it), as a local cancel does,
+        when a beat says the record asks it to: a cancel mark, another run holding it, or the
+        thread gone."""
         while True:
             await asyncio.sleep(thread_store.HEARTBEAT_SECONDS)
             try:
-                await self.threads.heartbeat(record)
-            except Exception as exc:  # a missed beat reads as stale at worst
+                stop = await self.threads.heartbeat(record)
+            except Exception as exc:  # a missed beat reads as stale at worst, and never fails the run
                 logger.warning("Run heartbeat failed on thread %s: %s", record.thread_id, type(exc).__name__)
+                continue
+            if stop and run is not None and not ending.is_set():
+                logger.info("Run %s on thread %s stopped through its record", record.run_id, record.thread_id)
+                run.cancel()  # never awaited: the run's end stops this task
 
-    async def _finish(self, record: RunRecord, log: EventLog, status: str, error_code: str) -> None:
-        """Close the event log, then write the record's end unless the history save already did
-        (``status`` empty). Shielded: a cancelled run is recorded as ``cancelled``."""
+    async def _finish(
+        self, record: RunRecord, log: EventLog, heartbeat: asyncio.Task[None], status: str, error_code: str
+    ) -> None:
+        """Close the event log, write the record's end unless the history save already did
+        (``status`` empty), then stop the heartbeat. Waited for through any number of cancels:
+        a cancelled run is recorded as ``cancelled`` even when stopped again meanwhile."""
 
         async def end() -> None:
-            await log.close()
-            if status:
-                await self.threads.finish_run(record, status, error_code)
+            try:
+                await log.close()
+                if status:
+                    await self.threads.finish_run(record, status, error_code)
+            finally:
+                await _stop(heartbeat)  # only now: a record gone stale before its end could be taken over
 
         write = asyncio.ensure_future(end())
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            pass  # cancelled again while finishing; the write carries on
-        except Exception as exc:
+        await _wait_through_cancel(write)
+        if (exc := write.exception()) is not None:
             logger.error("Failed to finish the run record on thread %s: %s", record.thread_id, type(exc).__name__)
 
     async def pending_interrupts(self, caller: Caller, thread_id: str) -> list[AGUIInterrupt]:
@@ -345,7 +381,9 @@ class AgentRunner:
         has no run."""
         live = self.live.get(caller, thread_id)
         if live is not None:
-            return self.attach(caller, thread_id, live, after)
+            await live.started()  # a start here may yet be refused: then the record shows the run
+            if live.count:
+                return self.attach(caller, thread_id, live, after)
         record = await self.threads.run_record(caller.scope, thread_id)
         if record is None or not record["run_id"]:
             return None
@@ -480,6 +518,18 @@ class EventLog:
 async def _stop(task: asyncio.Task[None]) -> None:
     task.cancel()
     await asyncio.wait({task})
+
+
+async def _wait_through_cancel(future: asyncio.Future[Any]) -> bool:
+    """Wait for ``future`` even if the waiting task is cancelled meanwhile, any number of
+    times. True if it was."""
+    cancelled = False
+    while not future.done():
+        try:
+            await asyncio.wait({future})
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
 
 
 def _with_subagent(message: Any, subagents: dict[str, dict[str, Any]]) -> dict[str, Any]:

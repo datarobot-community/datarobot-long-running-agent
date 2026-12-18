@@ -42,10 +42,11 @@ and the agent never runs.
 - `interrupted`: the server shut down under the run (a rollout). The checkpoint holds every
   finished step, so the next message on the thread carries on from there. See [Shutdown](live-runs.md#shutdown).
 - `stale`: derived when read, never stored. A `running` record whose `heartbeat_at` is more than
-  45 seconds old. While a run is live, the runner refreshes `heartbeat_at` every 15 seconds.
+  45 seconds old. While a run is live, the runner refreshes `heartbeat_at` every 5 seconds.
 
 `stale` means the process stopped refreshing the record, most likely because it was killed. It
-doesn't mean the run made no progress, and nothing acts on it.
+doesn't mean the run made no progress. Only the thread's next message acts on it: its run takes
+the thread over.
 
 ## Reading it
 
@@ -71,7 +72,7 @@ Measured with `MEMORY_CALL_COUNTS` against the in-memory fake (`test_run_record.
 | Resume (deny) | 11 | 16 |
 
 Of these, the record costs 1 to 3 calls and the [event log](live-runs.md#event-log) 3 or 4. Add one
-batch per second while the run streams, one PATCH per minute for the heartbeat, and one when
+batch per second while the run streams, one PATCH every 5 seconds for the heartbeat, and one when
 a run ends in `error`, `cancelled` or `interrupted`.
 
 ## What it doesn't do
@@ -80,7 +81,6 @@ These parts stay with the platform:
 
 - Detecting a crashed run as it happens, and acting on it: there is no sweeper, re-dispatch or
   timeout. A killed run reads `stale` until the thread runs again.
-- Cancelling a run from another replica.
 - Resuming without a caller, or acting for the recorded `owner` without one.
 - Running a paused run on the agent version it started under. The template only detects the
   change.

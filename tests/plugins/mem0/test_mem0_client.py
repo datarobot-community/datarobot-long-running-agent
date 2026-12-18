@@ -16,7 +16,7 @@ from plugins.mem0.scheduler import describe_error
 from tests.fakes.mem0 import SpaceRoutes
 from tests.fakes.memory import ENDPOINT
 
-TOKEN = "dr-tok-SECRET-123"
+TOKEN = "dr-tok-SECRET-123"  # gitleaks:allow
 SPACE = "8a2f6b9b-2e6a-4626-94bd-443ca7f4d313"
 
 

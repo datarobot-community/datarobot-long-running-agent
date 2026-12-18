@@ -18,6 +18,7 @@ classDiagram
   class ThreadStore {
     <<Protocol>>
     start_run() heartbeat() finish_run()
+    request_cancel()
     save() history() run_record()
     append_events() read_events()
     list_threads() rename() delete()
@@ -45,6 +46,10 @@ classDiagram
   patches all land. A document is at most 15,000 characters.
 - **`DocStore.take`** reads once: of concurrent callers, exactly one gets the document.
 - **`ThreadStore`** scopes everything by user: another user's thread reads as missing.
+- **`ThreadStore.start_run`** raises `RunBusy`, writing nothing, while the record is `running`
+  and not `stale`: of concurrent starts on one thread, from any process, exactly one wins.
+- **`ThreadStore.request_cancel`** marks the record's run (or the named one) while it is
+  `running`; otherwise it writes nothing and returns False.
 - **`ThreadStore.read_events`** returns only whole events, with a cursor to continue from.
   Only a thread's latest run keeps its log.
 - **`CheckpointStore`** is LangGraph's own interface, so LangGraph's savers fit as they are.

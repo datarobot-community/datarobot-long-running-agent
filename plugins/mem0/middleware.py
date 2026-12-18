@@ -5,7 +5,7 @@
   under ``recall_timeout``, and records the formatted block in graph state
   (``mem0_recall``: the block, the user scope and the user message's key; private, so it is in
   no input/output schema or AG-UI state). The checkpoint carries it, so a resume or replay of
-  the turn, on any replica, reuses the exact recall instead of searching again (CTX-2). A
+  the turn, on any replica, reuses the exact recall instead of searching again. A
   failure or timeout is logged, records nothing and means no memories for that run; a retry of
   the turn (a new run, e.g. after RUN_ERROR) searches again. ``before_agent`` doesn't run on a
   resume from an interrupt, so a resumed turn keeps its recall. A recall with memories also

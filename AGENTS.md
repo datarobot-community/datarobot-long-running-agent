@@ -15,7 +15,7 @@ Edit here:
 
 Rarely edit:
 
-- `core/`: the contracts plugins and the backend share (hook specs, `PluginContext`, storage interfaces, credential vocabulary, `Caller`, `GraphParts`, what `graph_factory(parts)` gets, the XAA token exchange the a2a and mcp plugins share, and the outbound HTTP helpers: proxy routes and retry delays). Imports nothing of ours
+- `core/`: the contracts plugins and the backend share (hook specs, `PluginContext`, storage interfaces, credential vocabulary, `Caller`, `GraphParts`, what `graph_factory(parts)` gets, the XAA token exchange the a2a and mcp plugins share, the workload token, and the outbound HTTP helpers: proxy routes and retry delays). Imports nothing of ours
 
 - the rest of `backend/`: `platform/` (DataRobot integration: Memory Service, identity, credentials, telemetry), `server/` (the HTTP app, transports and run loop), `graph.py` and `loader.py`. [Architecture](docs/concepts/architecture.md#backend-layout) has the layer rules
 - `frontend/src/components/ui/`, `frontend/src/components/block/`, `frontend/src/theme/` (vendored dr-ui)
@@ -47,10 +47,6 @@ Run from the repo root:
 - `npx shadcn add @dr-ui/...` overwrites vendored files without asking. `frontend/src/theme/theme-provider.tsx` has local edits.
 - Python dependencies go in the root `pyproject.toml`: `uv add <package>` at the root for the backend and your tools, `uv add --optional <plugin> <package>` for a plugin (an extra with its name). `task install` installs the extras of the plugins in `PLUGINS`, `task test` every plugin's. `evaluations/` and `infra/` keep their own projects. The backend tests run offline against fakes in `tests/`.
 - Settings are one model: `workflow.yaml`, then env over it, validated at startup. Secrets and `PLUGINS` are env only: [docs/reference/workflow-yaml.md](docs/reference/workflow-yaml.md).
-
-## Pull requests
-
-- The description follows `.github/pull_request_template.md`. `# Human Preamble` belongs to the person: never write or edit it. Put your notes under `## Agent`.
 
 ## Docs
 

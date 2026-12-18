@@ -92,12 +92,16 @@ async def test_gateway_failing_every_attempt_ends_bounded(rig, failure, caplog):
     assert result.failed and not result.finished, result.types()
     ttft_attempts = s["llm_ttft_retries"] + 1 if s["llm_ttft_timeout"] else 1
     max_requests = ttft_attempts * (s["llm_max_retries"] + 1)
-    assert 1 < rig.gateway.calls <= max_requests
+    assert 1 <= rig.gateway.calls <= max_requests
     if failure == "503":
         assert rig.gateway.calls == s["llm_max_retries"] + 1  # an API error is the SDK's to retry
         assert TTFT_FIRED not in caplog.text
     elif failure == "stall":
         assert rig.gateway.calls == ttft_attempts
+    else:
+        # langchain-openai's stream_chunk_timeout bounds opening the stream across all SDK
+        # retries, so without the watchdog a stall before headers is never retried.
+        assert rig.gateway.calls == 1
     # Bounded by the settings (SDK backoff is 1 ms here), never the SDK's 600s.
     bound = (ttft_attempts * s["llm_ttft_timeout"]) if s["llm_ttft_timeout"] else s["llm_stream_timeout"] * max_requests
     assert result.elapsed < bound + 2.0

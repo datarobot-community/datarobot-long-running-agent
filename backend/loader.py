@@ -54,7 +54,7 @@ from deepagents.backends.protocol import (
     LsResult,
     ReadResult,
     WriteResult,
-    _method_accepts_max_count,  # private (0.7.23): whether a backend's grep takes max_count
+    _grep_call_kwargs,  # private (0.7.49): the max_count/ignore_case keywords a backend's grep takes
 )
 
 # Private (0.7.23), used only here and pinned by tests/test_skill_commands.py: the frontmatter
@@ -133,7 +133,13 @@ class _Unavailable(BackendProtocol):
 
     @override
     def grep(
-        self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+        ignore_case: bool = False,
     ) -> GrepResult:
         return GrepResult(matches=[])
 
@@ -197,21 +203,31 @@ class ReadOnlyRoute(BackendProtocol):
 
     @override
     def grep(
-        self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+        ignore_case: bool = False,
     ) -> GrepResult:
         target = self._target()
-        if _method_accepts_max_count(type(target), "grep"):
-            return target.grep(pattern, path, glob, max_count=max_count)
-        return target.grep(pattern, path, glob)
+        kwargs = _grep_call_kwargs(type(target), "grep", max_count=max_count, ignore_case=ignore_case)
+        return target.grep(pattern, path, glob, **kwargs)
 
     @override
     async def agrep(
-        self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+        ignore_case: bool = False,
     ) -> GrepResult:
         target = self._target()
-        if _method_accepts_max_count(type(target), "agrep"):
-            return await target.agrep(pattern, path, glob, max_count=max_count)
-        return await target.agrep(pattern, path, glob)
+        kwargs = _grep_call_kwargs(type(target), "agrep", max_count=max_count, ignore_case=ignore_case)
+        return await target.agrep(pattern, path, glob, **kwargs)
 
     @override
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:

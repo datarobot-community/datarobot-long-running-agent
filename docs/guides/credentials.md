@@ -65,6 +65,7 @@ drops them when it completes, fails or is cancelled. Off without `SESSION_SECRET
 
 Uses DataRobot OAuth providers, configured in `oauth.providers`
 (`{github: {id: <provider id>}}`). When there are none, this resolver is off and `datarobot.auth` is never imported.
+`dr start` sets up Google, GitHub and Box providers: [OAuth apps](oauth-apps.md).
 
 ```mermaid
 flowchart TD

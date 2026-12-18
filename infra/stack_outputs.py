@@ -1,6 +1,6 @@
-"""Write a Pulumi program's outputs into a .env file or a DataRobot workload manifest.
+"""Write a Pulumi program's outputs into a .env file, or print a stack's outputs as shell exports.
 
-The same code as `datarobot_pulumi_utils.pulumi.stack_outputs`, kept here so infra needs only
+The dotenv half of `datarobot_pulumi_utils.pulumi.stack_outputs`, kept here so infra needs only
 `pulumi`. Fix a bug in both.
 
 Call these from the program, next to ``pulumi.export``::
@@ -8,7 +8,7 @@ Call these from the program, next to ``pulumi.export``::
     outputs = {"DATAROBOT_USE_CASE_ID": use_case.id, "MEMORY_SPACE_ID": space.id}
     for name, value in outputs.items():
         pulumi.export(name, value)
-    write_dotenv("../.env", outputs)  # or write_manifest("../.datarobot.yaml", outputs)
+    write_dotenv("../.env", outputs)
 
 The file is written once, after ``pulumi up`` has resolved every output; ``pulumi preview``
 writes nothing. If a resource fails, its output never resolves and the file is left as it was.
@@ -17,44 +17,28 @@ Secret outputs are left out with a warning: export a credential id instead.
 ``write_dotenv`` replaces an existing ``NAME=`` line in place (``export NAME=...`` keeps its
 ``export``) or appends one. Nothing else in the file changes.
 
-``write_manifest`` sets the top-level ``useCaseId`` from ``DATAROBOT_USE_CASE_ID``. Every other
-output becomes a ``source: string`` entry of the workload's ``environmentVars``, between the
-``# >>> infra outputs`` and ``# <<< infra outputs`` markers. The whole block is rewritten each
-time, so removing an output removes its variable. A missing marker or a name also declared
-outside the block fails the update.
+Run as a script, it reads ``pulumi stack output --json`` on stdin and prints ``export NAME='value'``
+lines for a POSIX shell to ``eval``. A secret output stops it. ``task deploy`` uses it in place of ``pulumi stack output
+--shell``, which prints PowerShell on Windows.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shlex
+import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import pulumi
 
-START_MARKER = "# >>> infra outputs"
-END_MARKER = "# <<< infra outputs"
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
-# A `name:` line of an environmentVars entry, not commented out (`- name: X` or `  name: X  # note`).
-NAME_LINE = re.compile(r"^\s*(?:-\s+)?name:\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?\s*(?:#.*)?$")
-VALUE_LINE = re.compile(r"^\s*value:\s*(.*?)\s*$")
-USE_CASE_OUTPUT = "DATAROBOT_USE_CASE_ID"
-USE_CASE_LINE = re.compile(r"^useCaseId:.*$")
-
-
-class ManifestError(Exception):
-    """The manifest can't be updated safely (missing markers, a name clash)."""
 
 
 def write_dotenv(path: str | Path, outputs: Mapping[str, pulumi.Input[Any]]) -> pulumi.Output[None] | None:
     """Write ``outputs`` into the .env file at ``path`` once they resolve. See the module docstring."""
     return _when_resolved(outputs, lambda values: _write_dotenv(Path(path), values))
-
-
-def write_manifest(path: str | Path, outputs: Mapping[str, pulumi.Input[Any]]) -> pulumi.Output[None] | None:
-    """Write ``outputs`` into the manifest at ``path`` once they resolve. See the module docstring."""
-    return _when_resolved(outputs, lambda values: _write_manifest(Path(path), values))
 
 
 def _when_resolved(
@@ -102,20 +86,6 @@ def _write_dotenv(path: Path, values: dict[str, str]) -> None:
         pulumi.log.info(f"wrote {', '.join(values)} to {path}")
 
 
-def _write_manifest(path: Path, values: dict[str, str]) -> None:
-    use_case_id = values.pop(USE_CASE_OUTPUT, None)
-    text = path.read_text(encoding="utf-8")
-    new_text, previous = update_manifest(text, values)
-    changes = describe_changes(previous, values)
-    if use_case_id:
-        new_text = set_use_case(new_text, use_case_id)
-        if f"useCaseId: {use_case_id}\n" not in text:
-            changes.append(f"  ~ useCaseId: {use_case_id}")
-    if new_text != text:
-        path.write_text(new_text, encoding="utf-8")
-        pulumi.log.info("\n".join([f"updated {path}:", *changes]))
-
-
 def _assignment(name: str) -> re.Pattern[str]:
     return re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=")
 
@@ -140,99 +110,27 @@ def set_dotenv(text: str, values: Mapping[str, str]) -> str:
     return "".join(lines)
 
 
-def _find_block(lines: list[str]) -> tuple[int, int, str]:
-    starts = [i for i, line in enumerate(lines) if line.strip().startswith(START_MARKER)]
-    ends = [i for i, line in enumerate(lines) if line.strip().startswith(END_MARKER)]
-    if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0]:
-        raise ManifestError(
-            f"expected one '{START_MARKER}' line followed by one '{END_MARKER}' line in environmentVars"
-        )
-    start = starts[0]
-    # Entries line up with the list item before the block, since a formatter may have moved the
-    # comments. With no item before it in environmentVars, they line up with the start marker.
-    item = lines[start]
-    for line in reversed(lines[:start]):
-        if line.strip() == "environmentVars:":
-            break
-        if line.lstrip().startswith("- "):
-            item = line
-            break
-    indent = item[: len(item) - len(item.lstrip())]
-    return start, ends[0], indent
+# What `pulumi stack output --json` prints for a secret without --show-secrets.
+MASKED_SECRET = "[secret]"
 
 
-def _parse_block(block: list[str]) -> dict[str, str]:
-    entries: dict[str, str] = {}
-    name: str | None = None
-    for line in block:
-        if line.lstrip().startswith("#"):
-            continue
-        if m := NAME_LINE.match(line):
-            name = m.group(1)
-            entries[name] = ""
-        elif name and (m := VALUE_LINE.match(line)):
-            raw = m.group(1)
-            try:
-                entries[name] = json.loads(raw) if raw.startswith('"') else raw.strip("'")
-            except json.JSONDecodeError:
-                entries[name] = raw
-    return entries
+def shell_exports(outputs: Mapping[str, Any]) -> str:
+    """``export NAME='value'`` lines for the scalar, non-secret ``outputs`` of a stack."""
+    lines = []
+    for name, value in sorted(outputs.items()):
+        if not ENV_NAME.fullmatch(name):
+            raise ValueError(f"not an environment variable name: {name!r}")
+        if value == MASKED_SECRET:
+            # Skipping it would let a value from .env stand in for it: stop the deploy instead.
+            raise ValueError(f"{name} is a secret output. Export a credential id instead.")
+        if isinstance(value, bool):
+            lines.append(f"export {name}={'true' if value else 'false'}")
+        elif isinstance(value, (str, int, float)):
+            lines.append(f"export {name}={shlex.quote(str(value))}")
+        else:
+            print(f"skipped {name}: only string, number and bool outputs are exported", file=sys.stderr)
+    return "".join(f"{line}\n" for line in lines)
 
 
-def _render_block(values: Mapping[str, str], indent: str) -> list[str]:
-    out: list[str] = []
-    for name in sorted(values):
-        out += [
-            f"{indent}- source: string\n",
-            f"{indent}  name: {name}\n",
-            # A JSON string is a valid YAML double-quoted scalar.
-            f"{indent}  value: {json.dumps(values[name])}\n",
-        ]
-    return out
-
-
-def update_manifest(text: str, values: Mapping[str, str]) -> tuple[str, dict[str, str]]:
-    """Manifest ``text`` with its infra outputs block rewritten for ``values``.
-
-    Return (new text, the block's previous entries).
-    """
-    lines = text.splitlines(keepends=True)
-    start, end, indent = _find_block(lines)
-    previous = _parse_block(lines[start + 1 : end])
-    outside = {
-        m.group(1)
-        for i, line in enumerate(lines)
-        if not (start <= i <= end) and not line.lstrip().startswith("#") and (m := NAME_LINE.match(line))
-    }
-    clashes = sorted(outside & set(values))
-    if clashes:
-        raise ManifestError(
-            f"{', '.join(clashes)} declared both by the stack and outside the infra outputs block; remove one of them"
-        )
-    new_lines = lines[: start + 1] + _render_block(values, indent) + lines[end:]
-    return "".join(new_lines), previous
-
-
-def set_use_case(text: str, use_case_id: str) -> str:
-    """``text`` with the top-level ``useCaseId`` set: replaced in place, or added after ``name``."""
-    lines = text.splitlines(keepends=True)
-    line = f"useCaseId: {use_case_id}\n"
-    for i, existing in enumerate(lines):
-        if USE_CASE_LINE.match(existing):
-            lines[i] = line
-            return "".join(lines)
-    after_name = next((i + 1 for i, existing in enumerate(lines) if existing.startswith("name:")), 0)
-    lines.insert(after_name, line)
-    return "".join(lines)
-
-
-def describe_changes(previous: Mapping[str, str], current: Mapping[str, str]) -> list[str]:
-    report = []
-    for name in sorted(set(previous) | set(current)):
-        if name not in previous:
-            report.append(f"  + {name}={current[name]}")
-        elif name not in current:
-            report.append(f"  - {name}")
-        elif previous[name] != current[name]:
-            report.append(f"  ~ {name}={current[name]} (was {previous[name]})")
-    return report
+if __name__ == "__main__":
+    sys.stdout.write(shell_exports(json.load(sys.stdin)))

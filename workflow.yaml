@@ -6,6 +6,9 @@ version: 1
 
 slash_builtins: all  # all, none, or the ones to keep: [new, help]
 
+oauth:  # providers come from OAUTH_PROVIDERS, which `task start` writes
+  example_tools: true
+
 mcp:
   servers:
     global: {}  # DataRobot Global MCP; the default when this section is left out

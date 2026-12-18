@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-TOKEN = "ghp_TestToken0123456789abcdefSECRET"
+TOKEN = "test-token-0123456789abcdefSECRET"
 GIT = shutil.which("git")
 
 # A git environment for the test's own setup commands: no user/system config, fixed identity.

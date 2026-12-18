@@ -178,7 +178,7 @@ saved history and a reload all hold the moderated text.
 ### Tool stage
 
 Runs only when `guardrails.tool_moderation` is set, in `wrap_tool_call`, on each tool result before
-the model sees it (v7 POL-1). Tool *calls* already go through approval gates (`INTERRUPT_ON`);
+the model sees it. Tool *calls* already go through approval gates (`INTERRUPT_ON`);
 this checks what tools return.
 
 - It uses its own config, not the prompt guards: a prompt limit such as the shipped 4,000 tokens
@@ -191,7 +191,7 @@ this checks what tools return.
 - Unavailable: under `timeout_action: block` the result is withheld
   (`[Tool output withheld: moderation was unavailable.]`); under `score` it goes through.
 - Every checked result is marked `response_metadata["guardrails"] = {"stage": "tool", ...}`.
-  That marker is the provenance record for tool output (see [Limitations](#limitations), POL-7).
+  That marker is the provenance record for tool output (see [Limitations](#limitations)).
 - It covers every tool, including MCP, JDBC, `read_file` and A2A remote agents, and subagent
   answers: deepagents' `task` tool returns a `Command`, and the tool message inside it is
   checked. A forked subagent's own tool results are checked too. A general-purpose subagent's
@@ -216,8 +216,11 @@ Guards report what they do in logs and spans.
 
 - `report` guards change nothing.
 - Every evaluation logs one INFO line, `guardrails <stage>: <action> in <latency>s {<guard metrics>}`,
-  never the text. An unavailable stage logs a WARNING instead,
+  on the run's `invoke_agent` span. A guard metric can be text (a PII guard's anonymized output).
+  An unavailable stage logs a WARNING instead,
   `guardrails <stage>: unavailable (<why>) after <n> tries`.
+- The moderations library logs `<stage> stage: <passed|blocked|replaced> (<n> guards) in <latency>s`
+  inside each `datarobot.moderation.evaluate_*` span.
 - The current span gets `guardrails.prompt.outcome`, `guardrails.response.outcome` and, for the
   tool stage, `guardrails.tool.outcome`: `pass`, `block`, `replace` or `unavailable`. That is
   the run's `invoke_agent` span: GenAI spans are never current, so with several tool calls the
@@ -227,21 +230,52 @@ Guards report what they do in logs and spans.
   log lines read `guardrails tool: ...`.
 - The moderations library adds a `DataRobot Guard: <name>` span per guard, with
   `datarobot.moderation.guard.*` attributes and guard violations, under `invoke_agent`.
-- Its custom metrics stay off without `MLOPS_DEPLOYMENT_ID`, so nothing is sent to a deployment.
+
+Metrics go out as OTel metrics (`datarobot.moderations.*`), one row per request as in the
+library's full pipeline. Nothing goes to a deployment's custom metrics. They go out only when
+both of these hold:
+
+- `OTEL_EXPORTER_OTLP_ENDPOINT` is set, so the library records them. Workload API sets it. The app
+  exports there unless `DATAROBOT_OTEL_ENDPOINT` is set ([Telemetry](../../docs/reference/telemetry.md#where-it-goes)).
+- `OTEL_METRICS_ENABLED` is on, so the app's meter provider exists to export them.
+
+The startup log line says which: `guard metrics on`, or `off` and why.
+
+- Each stage reports its latency and input count.
+- Per request: each guard's score and enforced count, blocked prompts and responses, and the
+  violation count. A blocked prompt ends the request; otherwise the prompt waits for the
+  response, across an approval too. Each tool result is its own row.
+- The library's `StageMetricsReporter` exports in the background. Failures log a WARNING on
+  `moderations.stage_metrics`: `Guard metrics not reported: <error type>` or `Guard metrics not
+  exported` (with traceback).
+- A run resumed on another replica is reported as two rows: the answer there, the prompt on the
+  first replica at the thread's next prompt (or once 1,000 threads wait).
+- The tool stage runs through the prompt stage, so tool results count in `total_prompts` and
+  `blocked_prompts`, alongside the user's prompts.
+- With mid-stream checks (`streaming_character_threshold`), each check counts in
+  `total_responses` and the response latency, but only the final verdict is in the row.
+- A fail-closed block that the plugin passes (a failing `report` guard under `timeout_action:
+  block`) is not counted as blocked.
+- At shutdown, prompts still waiting are reported alone, and exports get 5 seconds to finish.
 
 ### Unavailable
 
-"Unavailable" means the guards gave no verdict. It is its own outcome, never a block or a pass
-(v7 POL-2). A stage is unavailable when:
+"Unavailable" means the guards gave no verdict. It is its own outcome, never a block or a pass.
+A stage is unavailable when:
 
 - its deadline, `timeout_sec + 1` seconds, fires;
 - the moderations library raises; or
-- a guard that enforces (`block` or `replace`) left no score. The library catches a guard's own
-  error or timeout and lets the input through, so a missing score is the only sign. A
-  `report` guard that fails changes nothing.
+- a guard that enforces (`block` or `replace`) left no score. A failing `report` guard changes
+  nothing.
 
-The plugin forces the library's `timeout_action` to `score`, so a guard timeout is never turned
-into a block. An unavailable stage is retried twice, 1 and then 2 seconds apart. If it is still
+The library gets the config's `timeout_action` unchanged:
+
+- `score`: a failed guard lets the input through, leaving no score. The library sets no guard
+  deadline, so the plugin's deadline applies.
+- `block`: the library cuts guards off at `timeout_sec` and blocks fail-closed. The plugin
+  treats a block from a guard with no score as unavailable; a scored guard's block stays a block.
+
+An unavailable stage is retried twice, 1 and then 2 seconds apart. If it is still
 unavailable, the config's `timeout_action` decides:
 
 - `block`: an unchecked prompt ends the run, is withheld as a blocked
@@ -298,13 +332,13 @@ Keep these limits in mind when you use the plugin.
 - Judges see the latest user message and the final answer only, not the tool calls in between:
   the plugin passes no agent trajectory (`pipeline_interactions`). The tool stage sees each
   tool result on its own.
-- Untrusted content isn't labelled for the model (v7 POL-7, still Partial). Tool output is
+- Untrusted content isn't labelled for the model. Tool output is
   compacted (deepagents moves large results to `/large_tool_results/`) and, with
   `guardrails.tool_moderation` set, gated by the tool stage. The only label is the
   `response_metadata["guardrails"]` marker on each checked result, which no model or guard
   reads. In-band delimiters (`<untrusted>...</untrusted>` plus a system-prompt line) were left
   out: they cost tokens on every result, the model can copy the tags into its output, and they
-  are a prompt-level defence, which v7 says isn't enough on its own. Tracking taint across
+  are a prompt-level defence, which isn't enough on its own. Tracking taint across
   steps needs a design of its own.
 - The held final answer reaches the client all at once, after the response guards ran. With
   `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` on, the original text is still on the

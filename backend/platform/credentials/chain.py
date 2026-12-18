@@ -55,7 +55,7 @@ class CredentialChain:
         }
 
     def check(self, specs: Mapping[str, CredentialSpec]) -> None:
-        """Fail at startup when a configured credential can never resolve (IDN-17): one
+        """Fail at startup when a configured credential can never resolve: one
         ``ValueError`` naming every owner (tool, agent, source) and credential. For logs only:
         it names settings, which a model-facing error never does."""
         if not (missing := self.unservable(specs)):

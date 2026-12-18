@@ -1,8 +1,8 @@
 # Run limits plugin
 
 Puts ceilings on each run, so a run that goes wrong stops itself: tokens, model calls, tool
-calls, active wall-clock, subagent fan-out and pauses for a human. It covers the template's half
-of v7 BUD-3, BUD-4, DEL-5, GOV-3 and HIT-5. Cost ceilings and tree-wide budgets stay with the
+calls, active wall-clock, subagent fan-out and pauses for a human. The plugin
+enforces what it can see inside one run. Cost ceilings and tree-wide budgets stay with the
 platform (see [What stays with the platform](#what-stays-with-the-platform)).
 
 `run_limits` in `PLUGINS` turns it on. It has no browser part.
@@ -46,7 +46,7 @@ counters carry on. The next user message starts a new run with a fresh budget.
 
 The counters live in a private state key, `run_limits`. It is checkpointed but in no input or
 output schema, so neither a client nor the AG-UI state sees it. A run resumed on any replica
-continues with what it has left (v7 BUD-4). Its reducer adds deltas, so parallel `task` calls
+continues with what it has left. Its reducer adds deltas, so parallel `task` calls
 can each report their own spend in the same step.
 
 ### Stopping
@@ -89,7 +89,7 @@ graphs, and summarization's own model calls.
 
 ### Fan-out and depth
 
-Two checks keep the agent graph to what was declared (v7 DEL-5, GOV-3).
+Two checks keep the agent graph to what was declared.
 
 - **Fan-out:** only the first `parallel_subagents` `task` calls of one model turn run. The rest
   get an error result asking the model to run them once the others finish. A refused call runs
@@ -105,7 +105,7 @@ Two checks keep the agent graph to what was declared (v7 DEL-5, GOV-3).
 ### Interrupts
 
 Each resume of a run adds 1 to `interrupts`. At the cap, the run stops at its next model call,
-as at any ceiling (v7 HIT-5).
+as at any ceiling.
 
 - A pause can't be refused before it is raised (approvals are raised after the model call), so
   the cap means "at most N pauses, then stop". The tools approved in the last pause still run.
@@ -139,13 +139,12 @@ the platform:
 
 - **Cost.** Ceilings are in tokens, not money. Cost needs platform metering.
 - **Tree-wide budgets.** Limits are per run. Caps across a tree of child runs, and depth and
-  fan-out across remote A2A agents, need the platform's run tree (v7 DEL-1 to DEL-4).
+  fan-out across remote A2A agents, need the platform's run tree.
 - **Fail-closed metering.** If a model response carries no `usage_metadata`, its tokens count as
   0. The plugin can't refuse to run when metering is unavailable.
 - **Runs nobody resumes.** A run parked for a human, or orphaned by a crash, uses no budget, and
   nothing here expires it. That needs a supervisor outside the request.
-- **Who may interrupt whom.** Per-tree interrupt caps and routing questions to the right person
-  (v7 HIT-2).
+- **Who may interrupt whom.** Per-tree interrupt caps and routing questions to the right person.
 
 ## Limitations
 
@@ -158,7 +157,7 @@ Keep these limits in mind when you use the plugin.
 - Spend inside a subagent before it pauses for a human is lost: it reaches state only with the
   `task` result.
 - `tool_calls` counts the tool calls the model asks for, so a call a human rejects still counts.
-- Clarifications aren't de-duplicated (v7 HIT-7). The template has no ask-the-user tool or
+- Clarifications aren't de-duplicated. The template has no ask-the-user tool or
   clarification interrupt, so a model's question is an ordinary reply. An agent that adds one
   should record answers in state and check them before asking again. Approvals are already
   consumed once per pause.

@@ -451,7 +451,7 @@ class RemoteAgent:
         return result
 
     async def _cancel_remote(self, task_id: str, headers: dict[str, str]) -> None:
-        """The run was cancelled while the remote task was still running (DEL-6): ``CancelTask``
+        """The run was cancelled while the remote task was still running: ``CancelTask``
         it, best effort and bounded, and record the outcome. Never raises; the caller re-raises
         the cancellation. A repeat cancel gets ``not cancelable`` from the remote."""
         try:

@@ -10,10 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
-import subprocess
-import sys
-import time
 import uuid
 
 import httpx
@@ -21,6 +17,7 @@ import pytest
 
 from tests.e2e.agui import last_interrupts, run_input, stream_run
 from tests.e2e.credential_probe import HEADER, fingerprint
+from tests.e2e.server import free_port, start, stop
 
 PROMPTS = (
     "Call the probe_whoami tool and tell me what it returns.",
@@ -34,33 +31,15 @@ def server(tmp_path_factory):
     """The probe app on a free port; yields (client, log path)."""
     if not os.getenv("E2E_URL"):
         pytest.skip("E2E_URL is unset")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     log = tmp_path_factory.mktemp("probe") / "server.log"
-    with log.open("w") as out:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "tests.e2e.credential_probe:app", "--port", str(port)],
-            stdout=out,
-            stderr=subprocess.STDOUT,
-        )
+    proc = start("tests.e2e.credential_probe:app", port, log)
     client = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=httpx.Timeout(120, read=300))
     try:
-        deadline = time.monotonic() + 60
-        while True:
-            assert proc.poll() is None, f"probe server exited:\n{log.read_text()[-2000:]}"
-            try:
-                if client.get("/health").status_code == 200:
-                    break
-            except httpx.TransportError:
-                pass
-            assert time.monotonic() < deadline, "probe server did not start in 60s"
-            time.sleep(0.5)
         yield client, log
     finally:
         client.close()
-        proc.terminate()
-        proc.wait(10)
+        stop(proc)
 
 
 @pytest.fixture

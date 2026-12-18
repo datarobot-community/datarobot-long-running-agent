@@ -7,9 +7,9 @@ dependencies = [
     "ag-ui-langgraph>=0.0.47",
     "cryptography>=44",
     "datarobot[application-utils]>=3.19.0",
-    "deepagents>=0.7.23",
+    "deepagents>=0.7.49",
     "fastapi>=0.143.0",
-    "httpx>=0.28.1,<0.29",  # core/proxies.py imports the private httpx._utils.get_environment_proxies
+    "httpx>=0.28.1,<0.30",  # core/proxies.py imports the private httpx._utils.get_environment_proxies
     "langchain-openai>=1.7.0",
     "opentelemetry-exporter-otlp-proto-http>=1.45.1",
     "opentelemetry-instrumentation-fastapi>=0.66b1",
@@ -21,16 +21,18 @@ dependencies = [
     "jsonschema>=4.26.0",
     "referencing>=0.37.0",
     "datarobot-opentelemetry>=0.4.1",
+    "pyjwt[crypto]>=2.15.0",
+    "requests>=2.34.2",
 ]
 
 [project.optional-dependencies]
 # One per plugin, named after it, empty when it needs nothing beyond the base: `uv sync --extra <plugin>`
 # for each plugin in PLUGINS installs what they use.
-a2a = ["a2a-sdk[http-server]>=1.2.3,<2", "okta-client-python>=0.2.0,<0.3", "pyjwt[crypto]>=2.10,<3"]
+a2a = ["a2a-sdk[http-server]>=1.2.3,<2", "okta-client-python>=0.2.0,<0.4", "pyjwt[crypto]>=2.10,<3"]
 git_repos = []
-guardrails = ["datarobot-moderations[agui]>=11.5.3,<11.6"]
+guardrails = ["datarobot-moderations[agui]>=11.5.6,<11.6"]
 jdbc = ["duckdb>=1.5.6", "sqlglot>=30.24.0"]
-mcp = ["langchain-mcp-adapters>=0.3.2,<0.4", "okta-client-python>=0.2.0,<0.3", "pyjwt[crypto]>=2.10,<3"]
+mcp = ["langchain-mcp-adapters>=0.3.2,<0.4", "okta-client-python>=0.2.0,<0.4", "pyjwt[crypto]>=2.10,<3"]
 mem0 = ["mem0ai>=2.0"]
 oauth = []
 run_limits = []

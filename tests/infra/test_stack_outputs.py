@@ -8,9 +8,7 @@ import pytest
 import stack_outputs as so
 
 FIXTURES = Path(__file__).parent / "fixtures"
-# One stack run: OUTPUTS go in, the `.written` fixtures are the files it writes.
-MANIFEST = (FIXTURES / "manifest.yaml").read_text()
-MANIFEST_WRITTEN = (FIXTURES / "manifest.written.yaml").read_text()
+# One stack run: OUTPUTS go in, the `.written` fixture is the file it writes.
 DOTENV = (FIXTURES / "dotenv").read_text()
 DOTENV_WRITTEN = (FIXTURES / "dotenv.written").read_text()
 
@@ -24,7 +22,7 @@ OUTPUTS = {
 
 
 def stack_outputs() -> dict[str, Any]:
-    """OUTPUTS with API_TOKEN as a secret, which neither file gets."""
+    """OUTPUTS with API_TOKEN as a secret, which the file never gets."""
     return {**OUTPUTS, "API_TOKEN": pulumi.Output.secret(OUTPUTS["API_TOKEN"])}
 
 
@@ -50,17 +48,6 @@ def mocks() -> Iterator[None]:
 def run(write: Any, path: Path, outputs: dict[str, Any]) -> None:
     """Call ``write`` inside a Pulumi runtime and wait for it."""
     pulumi.runtime.test(lambda: write(path, outputs))()
-
-
-def run_manifest(tmp_path: Path, manifest: str, outputs: dict[str, Any]) -> str:
-    path = tmp_path / ".datarobot.yaml"
-    if not path.exists():
-        path.write_text(manifest)
-    run(so.write_manifest, path, outputs)
-    return path.read_text()
-
-
-# dotenv
 
 
 def test_appends_when_missing():
@@ -113,104 +100,22 @@ def test_names_must_be_env_shaped(tmp_path):
         so.write_dotenv(tmp_path / ".env", {"MEMORY_SPACE_ID\n": "a"})
 
 
-# manifest
-
-
-def test_write_manifest(tmp_path):
-    assert run_manifest(tmp_path, MANIFEST, stack_outputs()) == MANIFEST_WRITTEN
-
-
-def test_change_and_remove(tmp_path):
-    run_manifest(tmp_path, MANIFEST, {"MEMORY_SPACE_ID": "one", "OLD_ID": "x"})
-    text = run_manifest(tmp_path, MANIFEST, {"MEMORY_SPACE_ID": "two"})
-    assert '"two"' in text and "OLD_ID" not in text
-    assert so.describe_changes({"MEMORY_SPACE_ID": "one", "OLD_ID": "x"}, {"MEMORY_SPACE_ID": "two"}) == [
-        "  ~ MEMORY_SPACE_ID=two (was one)",
-        "  - OLD_ID",
-    ]
-
-
-def test_removing_every_output_empties_the_block(tmp_path):
-    run_manifest(tmp_path, MANIFEST, {"MEMORY_SPACE_ID": "one"})
-    assert run_manifest(tmp_path, MANIFEST, {}) == MANIFEST
-
-
-def test_idempotent(tmp_path):
-    outputs = {"MEMORY_SPACE_ID": "abc", "MEM0_SPACE_ID": "def"}
-    first = run_manifest(tmp_path, MANIFEST, outputs)
-    assert run_manifest(tmp_path, MANIFEST, outputs) == first
-
-
-def test_the_use_case_becomes_the_top_level_use_case_id(tmp_path):
-    outputs = {"DATAROBOT_USE_CASE_ID": "uc1", "MEMORY_SPACE_ID": "abc"}
-    text = run_manifest(tmp_path, MANIFEST, outputs)
-    assert text.startswith("name: my-agent\nuseCaseId: uc1\nartifact:\n")
-    assert "DATAROBOT_USE_CASE_ID" not in text and "name: MEMORY_SPACE_ID\n" in text
-    changed = run_manifest(tmp_path, MANIFEST, {**outputs, "DATAROBOT_USE_CASE_ID": "uc2"})
-    assert changed == text.replace("uc1", "uc2")
-
-
-def test_entries_line_up_with_the_list_when_comments_were_reindented(tmp_path):
-    shifted = MANIFEST.replace("              # >>>", "                # >>>").replace(
-        "              # <<<", "                # <<<"
-    )
-    text = run_manifest(tmp_path, shifted, {"MEMORY_SPACE_ID": "abc"})
-    assert "\n              - source: string\n                name: MEMORY_SPACE_ID\n" in text
-
-
-def test_secret_and_non_scalar_outputs_skipped(tmp_path):
-    outputs = {"API_TOKEN": pulumi.Output.secret("s3cret"), "NESTED": {"a": 1}, "NULLED": None, "CRED_ID": "c1"}
-    text = run_manifest(tmp_path, MANIFEST, outputs)
-    assert "s3cret" not in text and "NESTED" not in text and "NULLED" not in text
-    assert "name: CRED_ID\n" in text
-
-
-def test_values_needing_quotes_round_trip():
-    value = 'a: b # "c"\\d'
-    text, _ = so.update_manifest(MANIFEST, {"WEIRD": value})
-    _, previous = so.update_manifest(text, {"WEIRD": value})
-    assert previous == {"WEIRD": value}
-
-
-def test_missing_markers_fails_and_leaves_file(tmp_path):
-    manifest = MANIFEST.replace("              # <<< infra outputs\n", "")
-    with pytest.raises(so.ManifestError):
-        run_manifest(tmp_path, manifest, {"MEMORY_SPACE_ID": "abc"})
-    assert (tmp_path / ".datarobot.yaml").read_text() == manifest
-
-
-def test_name_clash_fails(tmp_path):
-    with pytest.raises(so.ManifestError, match="LLM_MODEL declared both"):
-        run_manifest(tmp_path, MANIFEST, {"LLM_MODEL": "other"})
-    assert (tmp_path / ".datarobot.yaml").read_text() == MANIFEST
-
-
-def test_name_with_trailing_comment_clashes():
-    with pytest.raises(so.ManifestError, match="LLM_MODEL declared both"):
-        so.update_manifest(MANIFEST.replace("name: LLM_MODEL", "name: LLM_MODEL  # set by hand"), {"LLM_MODEL": "x"})
-
-
-def test_empty_environment_vars_lines_up_with_marker():
-    manifest = "- name: main\n  environmentVars:\n    # >>> infra outputs\n    # <<< infra outputs\n"
-    text, _ = so.update_manifest(manifest, {"A": "1"})
-    assert text == (
-        "- name: main\n"
-        "  environmentVars:\n"
-        "    # >>> infra outputs\n"
-        "    - source: string\n"
-        "      name: A\n"
-        '      value: "1"\n'
-        "    # <<< infra outputs\n"
+def test_shell_exports_quotes_values():
+    outputs = {"MEMORY_SPACE_ID": "ms1", "MEM0_SPACE_ID": "", "ODD": "it's $HOME", "N": 3, "ON": True, "LIST": [1]}
+    assert so.shell_exports(outputs) == (
+        "export MEM0_SPACE_ID=''\n"
+        "export MEMORY_SPACE_ID=ms1\n"
+        "export N=3\n"
+        "export ODD='it'\"'\"'s $HOME'\n"
+        "export ON=true\n"
     )
 
 
-def test_commented_names_do_not_clash(tmp_path):
-    manifest = MANIFEST.replace(
-        "              # >>>",
-        "              # - source: string\n              #   name: MEM0_SPACE_ID\n              # >>>",
-    )
-    assert "name: MEM0_SPACE_ID\n" in run_manifest(tmp_path, manifest, {"MEM0_SPACE_ID": "m"})
+def test_shell_exports_names_must_be_env_shaped():
+    with pytest.raises(ValueError, match="bad;name"):
+        so.shell_exports({"bad;name": "x"})
 
 
-def test_empty_block_is_unchanged():
-    assert so.update_manifest(MANIFEST, {}) == (MANIFEST, {})
+def test_shell_exports_refuses_secrets():
+    with pytest.raises(ValueError, match="API_TOKEN"):
+        so.shell_exports({"API_TOKEN": so.MASKED_SECRET, "MEMORY_SPACE_ID": "ms1"})

@@ -11,6 +11,16 @@ env:
 vars:
   RUFF_VERSION: 0.17.5
   PY_DIRS: core backend plugins agent examples tests scripts infra
+  # The deployed stack's outputs (MEMORY_SPACE_ID, ...) as env vars, over the dev ids .env holds,
+  # for `dr workload up`, which reads them through `$NAME` in .datarobot.yaml. Fails when the stack
+  # doesn't exist, so a deploy never falls back to the dev ids. JSON, not `--shell`, which prints
+  # PowerShell on Windows; infra/stack_outputs.py turns it into exports for Task's POSIX shell.
+  DEPLOYED_STACK_ENV: |
+    set -e
+    outputs=$(cd infra && PULUMI_SKIP_UPDATE_CHECK=1 PULUMI_CONFIG_PASSPHRASE="${PULUMI_CONFIG_PASSPHRASE-}" \
+      pulumi stack output --json --non-interactive --stack "${INFRA_STACK:-prod}")
+    exports=$(printf '%s' "$outputs" | (cd infra && uv run --quiet python stack_outputs.py))
+    eval "$exports"
 
 includes:
   eval:
@@ -22,7 +32,7 @@ tasks:
     desc: Write .env (asks the questions in .datarobot/cli/), check the DataRobot API contract, install dependencies and create the dev use case and memory space (infra:up:dev). `dr start` runs this
     cmds:
       - dr dotenv setup --if-needed
-      # setup skips an existing .env; this replaces an expired token in it from the dr login.
+      # This replaces an expired token in .env from the dr login.
       - dr dotenv update
       # Re-read .env: this process loaded it before the questions, and a child's dotenv never
       # overrides inherited values. dr writes shell exports into .env, so those still win.
@@ -60,7 +70,11 @@ tasks:
 
   dev:backend:
     # Restart on edits to core, the backend, the plugins, the agent and the examples, prompts and skills included.
-    cmds: [uv run uvicorn backend.main:app --port 8765 --reload --reload-dir core --reload-dir backend --reload-dir plugins --reload-dir agent --reload-dir examples --reload-include '*.md']
+    # The *.md pattern goes in the environment, not on the command line: on Windows click expands a wildcard argument
+    # into the repo root's files (CHANGELOG.md, README.md and others), which uvicorn then rejects as extra arguments.
+    env:
+      UVICORN_RELOAD_INCLUDES: '*.md'
+    cmds: [uv run uvicorn backend.main:app --port 8765 --reload --reload-dir core --reload-dir backend --reload-dir plugins --reload-dir agent --reload-dir examples]
 
   config:
     desc: Print the settings the app would run with and where each comes from (--all for defaults too)
@@ -72,7 +86,8 @@ tasks:
 
   dev:build-studio:
     # `dr build-studio` on DATAROBOT_USE_CASE_ID (needs dr 0.19.0+). Never fails `task dev`; DEV_BUILD_STUDIO=false turns it off.
-    cmds: [./scripts/dev-build-studio.sh]
+    # Python (not bash), so it starts on Windows too.
+    cmds: ['uv run python scripts/dev_build_studio.py']
 
   test:
     desc: Backend pytest, infra script tests, frontend unit tests and production build
@@ -155,8 +170,10 @@ tasks:
         # From .env or the shell (Task's dotenv values reach the script's env, not template vars).
         stack="{{.STACK}}"
         uv sync -q --all-extras
-        stacks=$(pulumi stack ls --json --non-interactive)
-        if ! printf '%s' "$stacks" | grep -Eq "\"name\": *\"([^\"]*/)?${stack}\""; then
+        # Create the stack on first use. `pulumi stack --stack` is a read-only, per-command check:
+        # it reports whether the stack exists without changing the selected stack, and needs no grep,
+        # so Task's built-in shell runs it on Windows too (`pulumi up` targets --stack regardless).
+        if ! pulumi stack --stack "$stack" --show-name --non-interactive >/dev/null 2>&1; then
           pulumi stack init "$stack" --no-select --non-interactive
         fi
         # INFRA_OUTPUTS picks the file __main__.py writes the outputs to.
@@ -170,10 +187,10 @@ tasks:
         vars: { STACK: '${INFRA_DEV_STACK:-dev}', OUTPUTS: dotenv }
 
   infra:up:prod:
-    desc: 'The deployed stack (INFRA_STACK, default prod): its use case and memory space. Writes useCaseId and MEMORY_SPACE_ID into .datarobot.yaml'
+    desc: 'The deployed stack (INFRA_STACK, default prod): its use case and memory space. Writes .deploy.env; `task deploy` reads the ids from the stack'
     cmds:
       - task: infra:apply
-        vars: { STACK: '${INFRA_STACK:-prod}', OUTPUTS: manifest }
+        vars: { STACK: '${INFRA_STACK:-prod}', OUTPUTS: deploy }
 
   infra:up:
     desc: Both stacks (infra:up:dev, then infra:up:prod)
@@ -193,7 +210,9 @@ tasks:
         export PULUMI_CONFIG_PASSPHRASE="${PULUMI_CONFIG_PASSPHRASE-}"
         stack="{{.STACK}}"
         # A stack that was never created has nothing to delete, so `infra:down` goes on to the next one.
-        if ! pulumi stack ls --json --non-interactive | grep -Eq "\"name\": *\"([^\"]*/)?${stack}\""; then
+        # `pulumi stack --stack` is a read-only, per-command existence check: it leaves the selected
+        # stack unchanged and needs no grep, so this runs under Task's built-in shell on Windows too.
+        if ! pulumi stack --stack "$stack" --show-name --non-interactive >/dev/null 2>&1; then
           echo "infra: no stack $stack, nothing to delete."
           exit 0
         fi
@@ -223,7 +242,9 @@ tasks:
       DATAROBOT_CLI_FEATURE_WORKLOAD: 'true'
     cmds:
       - task: infra:up:prod
-      - 'dr workload up {{.CLI_ARGS}}'
+      - |
+        {{.DEPLOYED_STACK_ENV}}
+        dr workload up {{.CLI_ARGS}}
 
   teardown:
     desc: 'Delete the workload with its artifact (`dr workload delete --purge`, which asks first), then the deployed stack (task infra:down:prod): task teardown [-- --yes]'
@@ -238,8 +259,10 @@ tasks:
       - task: infra:down:prod
 
   deploy:plan:
-    desc: Show what `dr workload up` would change on the server, with the stack outputs the last `task deploy` wrote
+    desc: Show what `dr workload up` would change on the server, with the deployed stack's current outputs
     env:
       DATAROBOT_CLI_FEATURE_WORKLOAD: 'true'
     cmds:
-      - dr workload up --dry-run --diff
+      - |
+        {{.DEPLOYED_STACK_ENV}}
+        dr workload up --dry-run --diff

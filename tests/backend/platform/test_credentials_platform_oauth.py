@@ -170,7 +170,7 @@ async def test_token_cached_until_near_expiry(oauth, fake):
 
 
 async def test_token_reused_for_at_most_max_age(memory):
-    """IDN-7: an hour-long token is reused for ``max_age`` seconds after the fetch, not its life."""
+    """An hour-long token is reused for ``max_age`` seconds after the fetch, not its life."""
     now = [100.0]
     store = MemoryDocStore(memory)
     component = FakeOAuthComponent()

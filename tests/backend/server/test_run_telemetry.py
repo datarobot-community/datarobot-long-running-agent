@@ -1,16 +1,18 @@
 """A run that pauses and resumes, in telemetry (docs/reference/telemetry.md): each segment is its own
-trace, a resume links to the first segment (OBS-2), and parks and resumes are counted by
-interrupt reason with the time parked (OBS-3)."""
+trace, a resume links to the first segment, and parks and resumes are counted by
+interrupt reason with the time parked."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from opentelemetry.trace import StatusCode
 
 from backend.platform import tracing
+from core.storage import RunBusy
 from tests.fakes.gateway import FakeGateway, ok, tool_call
-from tests.fakes.runner_rig import Rig, install, run
+from tests.fakes.runner_rig import CALLER, Rig, install, run
 
 SEND = ("send_message", {"to": "ada@example.com", "body": "green"})
 APPROVE = {"status": "resolved", "payload": {"approved": True}}
@@ -118,6 +120,25 @@ async def test_park_and_resume_are_counted_by_reason_with_time_parked(rig, metri
     assert duration.attributes == {"reason": "tool_approval"} and duration.count == 1
     assert 3600 <= duration.sum < 3660
     assert tuple(duration.explicit_bounds)[-1] == 604800  # park buckets, a single stream
+
+
+async def test_a_refused_start_counts_as_started_only(rig, metric_reader, spans, caplog):
+    """A start refused because the thread's run is live (on any replica) never ran: it is
+    counted as started, never as failed or succeeded, has no duration, logs no warning, and
+    its span carries no error, only the refusal."""
+    await rig.services().threads.start_run(CALLER.scope, "t1", "r1", [{"id": "m1", "role": "user", "content": "hi"}])
+    active = lambda data: sum(p.value for p in data.get("agent.runs.active", []))  # noqa: E731 - cumulative
+    before = active(collect(metric_reader))
+    result = await run(rig.services(), "t1", "again")
+    assert isinstance(result.error, RunBusy) and not result.events
+    data = collect(metric_reader)
+    assert [p.value for p in data["agent.runs.started"]] == [1]
+    assert data.keys().isdisjoint({"agent.runs.failed", "agent.runs.succeeded", "agent.run.duration"})
+    assert active(data) == before
+    [span] = segments(spans)
+    assert span.status.status_code == StatusCode.UNSET and tracing.ERROR_TYPE not in span.attributes
+    assert span.attributes[tracing.RUN_REFUSED] is True
+    assert "without RUN_FINISHED" not in caplog.text
 
 
 async def test_a_completed_run_counts_no_park(rig, metric_reader):

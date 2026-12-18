@@ -1,4 +1,4 @@
-"""The identity rule (IDN-11): stable id first, mutable headers only if they agree, else refused."""
+"""The identity rule: stable id first, mutable headers only if they agree, else refused."""
 
 from __future__ import annotations
 

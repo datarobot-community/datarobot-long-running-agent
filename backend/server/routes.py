@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, ValidationError
 
-from core.storage import DocStore, ThreadStore
+from core.storage import DocStore, RunBusy, ThreadStore
 
 from ..config import Settings
 from ..platform.doc_store import DocTooLarge
@@ -28,7 +28,7 @@ from ..platform.identity import current_caller, current_scope, whoami
 from ..platform.memory import MemoryContext
 from ..platform.threads import thread_key
 from . import completions
-from .live import RunBusy, ShuttingDown
+from .live import ShuttingDown
 from .runs import AgentRunner
 from .user_settings import DOC_ID as SETTINGS_DOC
 from .user_settings import NAMESPACE as SETTINGS_NS
@@ -46,6 +46,10 @@ class CreateThread(BaseModel):
 
 class RenameThread(BaseModel):
     title: str
+
+
+class CancelRun(BaseModel):
+    run_id: str = ""
 
 
 def threads_router(threads: ThreadStore, runner: AgentRunner) -> APIRouter:
@@ -83,10 +87,20 @@ def threads_router(threads: ThreadStore, runner: AgentRunner) -> APIRouter:
         return _agui_stream(events, request)
 
     @router.post("/{thread_id}/run/cancel")
-    async def cancel_thread_run(thread_id: str) -> dict[str, Any]:
-        if not await runner.live.cancel(current_caller(), thread_id):
-            raise HTTPException(404, "No run in progress on this thread here")
-        return {"cancelled": True}
+    async def cancel_thread_run(thread_id: str, body: CancelRun | None = None):
+        """Stop the thread's run: at once when it is an AG-UI run live here (200), else through
+        its record, at its next heartbeat on the replica running it (202; A2A and
+        chat-completions runs too, even on this replica). A ``run_id`` names the run, so no other
+        run is stopped; one not recorded yet answers 404."""
+        caller = current_caller()
+        live = runner.live.get(caller, thread_id)
+        run_id = body.run_id if body else ""
+        if live is not None and run_id in ("", live.run_id) and await runner.live.cancel(caller, thread_id):
+            if not isinstance(live.error, RunBusy):  # a start the record refused stopped nothing
+                return {"cancelled": True}
+        if await threads.request_cancel(caller.scope, thread_id, run_id):
+            return JSONResponse({"cancel_requested": True}, status_code=202)
+        raise HTTPException(404, "No run in progress on this thread")
 
     @router.patch("/{thread_id}")
     async def rename_thread(thread_id: str, body: RenameThread) -> dict[str, Any]:
@@ -205,8 +219,10 @@ def agui_router(runner: AgentRunner) -> APIRouter:
 
     @router.post("/generate/stream")
     async def run_agent(input_data: RunAgentInput, request: Request):
+        if not input_data.run_id:  # every run gets an id, so a cancel from another replica can name it
+            input_data = input_data.model_copy(update={"run_id": str(uuid.uuid4())})
         try:
-            live = runner.live.start(current_caller(), input_data)
+            live = await runner.live.start(current_caller(), input_data)
         except RunBusy:
             return JSONResponse({"detail": "The thread already has a run in progress"}, status_code=409)
         except ShuttingDown:
@@ -350,11 +366,16 @@ def mount_spa(
     plugin_config: dict[str, dict[str, Any]],
     commands: dict[str, Any] | None = None,
 ) -> None:
-    """Serve the built frontend. Registered last: its catch-all route must not shadow others."""
+    """Serve the built frontend, and its config at ``/api/config`` for the Vite dev server (vite.config.ts).
+    Registered last: its catch-all route must not shadow others."""
     static_dir = Path(settings.static_dir)
     commands_config = commands or {"skills": [], "builtins": "all"}
     if (static_dir / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
+
+    @app.get("/api/config", include_in_schema=False)
+    async def app_config() -> dict[str, Any]:
+        return {"plugins": plugin_config, "commands": commands_config}
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa(full_path: str, request: Request):

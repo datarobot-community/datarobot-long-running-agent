@@ -20,13 +20,11 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from ag_ui.core import BaseEvent, RunAgentInput
 from langchain_core.runnables.config import var_child_runnable_config
 
+from core.storage import RunBusy
+
 from ..platform.identity import Caller
 
 RunFn = Callable[[Caller, RunAgentInput], AsyncGenerator[BaseEvent]]
-
-
-class RunBusy(Exception):
-    """The thread already has a live run in this process."""
 
 
 class ShuttingDown(Exception):
@@ -57,6 +55,11 @@ class LiveRun:
                 self.events.append(event)
                 self.count += 1
             self._changed.notify_all()
+
+    async def started(self) -> None:
+        """Wait for the run's first event or its end."""
+        async with self._changed:
+            await self._changed.wait_for(lambda: self.done or self.count > 0)
 
     async def attach(self, after: int = 0) -> AsyncIterator[BaseEvent]:
         """The run's events from index ``after`` until it ends. Re-raises what the run raised.
@@ -89,7 +92,10 @@ class LiveRuns:
     def get(self, caller: Caller, thread_id: str) -> LiveRun | None:
         return self._runs.get((caller.scope, thread_id))
 
-    def start(self, caller: Caller, input_data: RunAgentInput) -> LiveRun:
+    async def start(self, caller: Caller, input_data: RunAgentInput) -> LiveRun:
+        """Start the run and wait for its first event or its end, so a start the run record
+        refuses raises ``RunBusy`` here, before any stream. ``ShuttingDown`` once the
+        process takes no new runs, a shutdown during the wait included."""
         if self.closing:
             raise ShuttingDown
         key = (caller.scope, input_data.thread_id)
@@ -104,6 +110,20 @@ class LiveRuns:
         live.task = asyncio.create_task(
             self._drive(key, live, caller, input_data), name=f"run-{input_data.run_id}", context=context
         )
+        started = asyncio.ensure_future(live.started())
+        try:
+            await asyncio.wait({started, live.task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            started.cancel()
+        if live.task.done() and not live.done:
+            # Cancelled before its first step, or again in _drive's last publish, after its cleanup.
+            if self._runs.get(key) is live:
+                del self._runs[key]
+            await live._publish()
+        if live.count == 0 and self.closing:
+            raise ShuttingDown
+        if isinstance(live.error, RunBusy):
+            raise live.error
         return live
 
     async def _drive(self, key: tuple[str, str], live: LiveRun, caller: Caller, input_data: RunAgentInput) -> None:
@@ -114,7 +134,7 @@ class LiveRuns:
                 await live._publish(event)
         except asyncio.CancelledError:
             pass  # cancel or shutdown: attached streams just end
-        except Exception as exc:  # the runner already logged and recorded it
+        except Exception as exc:  # the runner already logged and recorded it, or refused the start (RunBusy)
             error = exc
         finally:
             # A cancel can land in _publish, outside the generator; closing it here, in this

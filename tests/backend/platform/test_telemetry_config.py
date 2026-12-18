@@ -6,6 +6,7 @@ import logging
 import threading
 
 import pytest
+import requests
 from opentelemetry import metrics, trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter
@@ -55,6 +56,15 @@ def test_entity_is_the_workload_then_the_use_case(workload_id, use_case_id, enti
     assert telemetry.otel_entity(fake_settings(workload_id=workload_id, use_case_id=use_case_id)) == entity
 
 
+def test_otel_endpoint_prefers_ours_then_workload_apis_then_the_derived_one(monkeypatch):
+    settings = fake_settings(datarobot_endpoint="https://dr.example/api/v2")
+    assert settings.otel_endpoint == "https://dr.example/otel"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://relay:4315/")
+    assert settings.otel_endpoint == "http://relay:4315"
+    monkeypatch.setenv("DATAROBOT_OTEL_ENDPOINT", "http://local:4318/otel")
+    assert settings.otel_endpoint == "http://local:4318/otel"
+
+
 def test_use_case_settings(monkeypatch):
     # DATAROBOT_DEFAULT_USE_CASE is the infra/ stack's input, unchecked here: never the entity.
     monkeypatch.setenv("DATAROBOT_DEFAULT_USE_CASE", "picked")
@@ -89,13 +99,31 @@ def test_no_exporter(kind):
     assert telemetry.build_tracer_provider(fake_settings(otel_traces_enabled=True, otel_traces_exporter=kind)) is None
 
 
+def sent(kwargs: dict) -> dict:
+    """An exporter's kwargs as an export sends them: its headers and the token its session adds."""
+    request = kwargs["session"].auth(requests.Request("POST", "http://fake").prepare())
+    headers = {**kwargs["headers"], "X-DataRobot-Api-Key": request.headers["X-DataRobot-Api-Key"]}
+    return {k: v for k, v in kwargs.items() if k != "session"} | {"headers": headers}
+
+
+def test_otlp_exporter_reads_the_token_on_each_export(monkeypatch):
+    import opentelemetry.exporter.otlp.proto.http.trace_exporter as otlp
+
+    seen = {}
+    monkeypatch.setattr(otlp, "OTLPSpanExporter", lambda **kwargs: seen.update(kwargs))
+    settings = fake_settings(otel_traces_enabled=True, workload_id="w1")
+    telemetry.span_exporter(settings, "otlp")
+    monkeypatch.setattr(type(settings), "app_token", property(lambda _: "refreshed"))
+    assert sent(seen)["headers"]["X-DataRobot-Api-Key"] == "refreshed"
+
+
 def test_otlp_exporter_targets_the_workload(monkeypatch):
     import opentelemetry.exporter.otlp.proto.http.trace_exporter as otlp
 
     seen = {}
     monkeypatch.setattr(otlp, "OTLPSpanExporter", lambda **kwargs: seen.update(kwargs) or "exporter")
     assert telemetry.span_exporter(fake_settings(otel_traces_enabled=True, workload_id="w1"), "otlp") == "exporter"
-    assert seen == {
+    assert sent(seen) == {
         "endpoint": "http://fake/otel/v1/traces",
         "headers": {"X-DataRobot-Api-Key": "t", "X-DataRobot-Entity-Id": "workload-w1"},
     }
@@ -108,7 +136,7 @@ def test_otlp_exporter_targets_the_use_case_without_a_workload(monkeypatch):
     seen = {}
     monkeypatch.setattr(otlp, "OTLPSpanExporter", lambda **kwargs: seen.update(kwargs) or "exporter")
     assert telemetry.span_exporter(fake_settings(otel_traces_enabled=True, use_case_id="uc1"), "otlp") == "exporter"
-    assert seen == {
+    assert sent(seen) == {
         "endpoint": "http://fake/otel/v1/traces",
         "headers": {"X-DataRobot-Api-Key": "t", "X-DataRobot-Entity-Id": "experiment_container-uc1"},
     }
@@ -134,7 +162,7 @@ def test_metrics_export_to_the_entity(monkeypatch, workload_id, use_case_id, ent
         fake_settings(otel_metrics_enabled=True, workload_id=workload_id, use_case_id=use_case_id)
     )
     assert seen["endpoint"] == "http://fake/otel/v1/metrics"
-    assert seen["headers"] == {"X-DataRobot-Api-Key": "t", "X-DataRobot-Entity-Id": entity}
+    assert sent(seen)["headers"] == {"X-DataRobot-Api-Key": "t", "X-DataRobot-Entity-Id": entity}
     (provider,) = installed
     assert isinstance(provider, MeterProvider) and telemetry._installed == [provider]
     provider.shutdown()
@@ -281,7 +309,7 @@ def test_logs_export_to_the_entity(
     monkeypatch.setattr(otlp, "OTLPLogExporter", lambda **kwargs: seen.update(kwargs) or memory)
     telemetry.configure(fake_settings(otel_logs_enabled=True, workload_id=workload_id, use_case_id=use_case_id))
 
-    assert seen == {
+    assert sent(seen) == {
         "endpoint": "http://fake/otel/v1/logs",
         "headers": {"X-DataRobot-Api-Key": "t", "X-DataRobot-Entity-Id": entity},
     }

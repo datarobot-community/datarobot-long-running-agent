@@ -139,7 +139,7 @@ class MCPPlugin:
             for p in s.forward_providers
         }
         if any(s.auth == "datarobot" for s in servers) and (
-            context.settings.strict_identity or not context.settings.datarobot_api_token
+            context.settings.strict_identity or not context.settings.app_token
         ):
             specs["MCP tool calls"] = DR_TOKEN
         return specs
@@ -192,7 +192,7 @@ class MCPPlugin:
             signer = AuthContextSigner(secret)
             # Private to the plugin, never in the chain (see headers.py).
             # STRICT_IDENTITY: no fallback, listing and calls carry only the caller's token.
-            app_token = None if settings.strict_identity else AppToken(settings.datarobot_api_token)
+            app_token = None if settings.strict_identity else AppToken(settings.app_token)
 
             def header_source(providers: list[str]) -> HeaderSource:
                 forward = {

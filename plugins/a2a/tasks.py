@@ -63,7 +63,7 @@ class ClaimLost(ValueError):
 
 
 class NotAwaiting(ValueError):
-    """The record is not awaiting the given generation (internal: aborts a conditional write)."""
+    """The record isn't in the state a conditional write expects (internal: aborts that write)."""
 
 
 def message_key(message_id: str) -> str:
@@ -215,6 +215,22 @@ class TaskRecords:
 
         changes = {"state": "working", "run_id": run_id, **self._stamp()}
         return await self.store.patch(NAMESPACE, scope, f"task:{task_id}", changes, finalize=check)
+
+    async def unclaim(self, scope: str, task_id: str, generation: int | None, *, message_id: str) -> None:
+        """Undo ``claim`` for a resume whose run never started (refused as busy): the task awaits
+        pause ``generation`` again, and ``message_id`` may answer it. A no-op once the task moved on."""
+
+        def check(doc: dict[str, Any]) -> dict[str, Any]:
+            if doc.get("state") != "working" or doc.get("awaiting") is not None:
+                raise NotAwaiting(task_id)
+            doc.update(state="input-required", awaiting=generation)
+            doc["answered"] = [k for k in doc.get("answered") or [] if k != message_key(message_id)]
+            return doc
+
+        try:
+            await self.store.patch(NAMESPACE, scope, f"task:{task_id}", self._stamp(), finalize=check)
+        except NotAwaiting:
+            pass
 
     async def mark_shown(self, scope: str, task_id: str, generation: int) -> bool:
         """Record that the client has been shown pause ``generation`` (its response was delivered,

@@ -86,6 +86,9 @@ class FakeModerator:
     responses: list[Verdict] = field(default_factory=list)
     tools: list[Verdict] = field(default_factory=list)
     calls: list[tuple[str, str, str | None]] = field(default_factory=list)
+    # Each report: (prompt actions, response action or None).
+    reports: list[tuple[list[str], str | None]] = field(default_factory=list)
+    held: dict[Any, list[Verdict]] = field(default_factory=dict)  # hold_metrics, per thread
     block_unavailable: bool = True  # timeout_action: block
     holds_response: bool = True
     stream_threshold: int | None = None
@@ -101,6 +104,18 @@ class FakeModerator:
     async def tool(self, text: str, event_attributes: dict[str, str] | None = None) -> Verdict:
         self.calls.append(("tool", text, None))
         return self.tools.pop(0) if self.tools else Verdict("pass")
+
+    def report_metrics(self, prompts=(), response: Verdict | None = None) -> None:
+        if prompts or response is not None:
+            self.reports.append(([v.action for v in prompts], response.action if response else None))
+
+    def hold_metrics(self, key: Any, prompts) -> None:
+        if (stale := self.held.pop(key, None)) is not None:
+            self.report_metrics(stale)
+        self.held[key] = list(prompts)
+
+    def release_metrics(self, key: Any, response: Verdict | None = None) -> None:
+        self.report_metrics(self.held.pop(key, []), response)
 
     def stage(self, name: str) -> list[str]:
         return [text for stage, text, _ in self.calls if stage == name]
@@ -129,3 +144,12 @@ class Counting:
     async def tool(self, text: str, event_attributes: dict[str, str] | None = None) -> Verdict:
         self.tools.append(text)
         return await self.inner.tool(text, event_attributes)
+
+    def report_metrics(self, prompts=(), response: Verdict | None = None) -> None:
+        self.inner.report_metrics(prompts, response)
+
+    def hold_metrics(self, key: Any, prompts) -> None:
+        self.inner.hold_metrics(key, prompts)
+
+    def release_metrics(self, key: Any, response: Verdict | None = None) -> None:
+        self.inner.release_metrics(key, response)

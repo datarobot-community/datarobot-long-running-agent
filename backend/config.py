@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, create_mode
 from pydantic.fields import FieldInfo
 
 from core.config import WorkflowConfig, env, parse_list, parse_mapping
+from core.workload_token import workload_token
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,8 @@ class Settings(WorkflowConfig):
     section."""
 
     datarobot_endpoint: str
-    datarobot_api_token: str = Field(json_schema_extra=env(secret=True))
+    # The app's own token. Unset on a workload with workload identity: read ``app_token``.
+    datarobot_api_token: str = Field("", json_schema_extra=env(secret=True))
     # LiteLLM model name, as `dr start` writes it; backend.graph.gateway_model maps it to the gateway's.
     llm_model: str = "datarobot/anthropic/claude-haiku-4-5-20251001"
     # An LLM served by a DataRobot workload instead of the LLM Gateway (backend.graph.llm_endpoint).
@@ -127,6 +129,19 @@ class Settings(WorkflowConfig):
     # Where each key came from: ``{dotted key: "env NAME" or "workflow.yaml"}`` (``describe``).
     _sources: dict[str, str] = PrivateAttr(default_factory=dict)
 
+    @property
+    def app_token(self) -> str:
+        """The app's own DataRobot token: ``DATAROBOT_API_TOKEN``, else the workload's identity token
+        (``core.workload_token``). Read it at each call, never once at startup: the workload token
+        expires. Raises when neither is set."""
+        # The LLM, Memory Service and OTLP read this per call. PlatformOAuth and the plugins read it
+        # once at startup, so a workload must restart within the token's 7 days.
+        if self.datarobot_api_token:
+            return self.datarobot_api_token
+        if (token := workload_token()) is None:
+            raise RuntimeError("Set DATAROBOT_API_TOKEN, or run as a workload with workload identity on")
+        return token
+
     @field_validator("datarobot_endpoint", "oauth_endpoint")
     @classmethod
     def _no_trailing_slash(cls, value: str | None) -> str | None:
@@ -139,7 +154,9 @@ class Settings(WorkflowConfig):
 
     @property
     def otel_endpoint(self) -> str:
-        explicit = os.getenv("DATAROBOT_OTEL_ENDPOINT")
+        """OTLP base URL. Workload API sets ``OTEL_EXPORTER_OTLP_ENDPOINT`` to its OTel relay; an
+        Agent Runtime Grid's gateway has no ``/otel`` route, so the relay is the only way out there."""
+        explicit = os.getenv("DATAROBOT_OTEL_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
         return (explicit or self.datarobot_endpoint.removesuffix("/api/v2") + "/otel").rstrip("/")
 
     @property

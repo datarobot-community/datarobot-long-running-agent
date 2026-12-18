@@ -47,7 +47,7 @@ a2a:
 | `registry_soft_cache_ttl` | `AGENT_CARD_REGISTRY_SOFT_CACHE_TTL` | The cache TTL | Seconds a registry card is reused without asking the registry |
 | `registry_timeout` | `AGENT_CARD_REGISTRY_TIMEOUT` | `30` | Seconds per registry request |
 | `registry_source` | `AGENT_CARD_REGISTRY_SOURCE` | `datarobot_endpoint` | `prefer_enclave`: `https://$DR_WORKLOAD_EXTERNAL_URL_HOST/api/v2` when that and `DR_WORKLOAD_EXTERNAL_URL_PREFIX` are set |
-| `registry_path` | `AGENT_CARD_REGISTRY_PATH` | `/agentCards/` | The registry path after the `/api/v2` base |
+| `registry_path` | `AGENT_CARD_REGISTRY_PATH` | `/agentCards/` | The registry path after the `/api/v2` base. On the Agent Runtime Grid, `/discovery/agentCards/` (agent-discovery's), unless the grid also routes `/api/v2/agentCards/` there |
 
 `auth: xaa` also needs the agent's Okta key (`IDP_AGENT_ID`, `IDP_AGENT_PRIVATE_KEY_JWK`) and the
 `xaa` section: [XAA settings](../../docs/concepts/xaa.md#settings).
@@ -180,7 +180,7 @@ Errors are JSON-RPC errors, never HTTP 500.
 | Code | When |
 |---|---|
 | -32001 | Unknown task |
-| -32602 | A task not awaiting input (completed, resumed by another message, or answered over AG-UI, which cancels it), or a wrong answer |
+| -32602 | A task not awaiting input (completed, resumed by another message, or answered over AG-UI, which cancels it), a wrong answer, or an answer while the context has a run in progress |
 | -32002 | Not cancelable |
 
 A new message on a context whose thread awaits input is -32602 and isn't processed. The error
@@ -191,14 +191,15 @@ then resend.
 
 ### Cancel
 
-`tasks/cancel` stops a run in this process, or cancels an `input-required` task by answering its
-interrupts `cancelled` through the run function. A tool approval is rejected, and the agent's
-reply becomes the canceled task's artifact.
+`tasks/cancel` stops a running task on any replica, or cancels an `input-required` task by
+answering its interrupts `cancelled` through the run function. A tool approval is rejected, and
+the agent's reply becomes the canceled task's artifact.
 
 - If that run fails before the input is resolved, the cancel is -32002 and the task stays
   `input-required`.
 - If the agent asks for new input on the way, the cancel returns the task `input-required` again.
-- A run on another replica can't be canceled.
+- A task running on another replica is returned as it stands, and that replica stops it at its
+  next heartbeat (every 5 seconds). Before its run is recorded, the cancel is -32002.
 
 ## Client
 
@@ -334,7 +335,7 @@ Keep these limits in mind when you use the plugin.
   or `tasks/list`.
 - Resubscribe works on the replica running the task only ([Live runs](../../docs/concepts/live-runs.md)).
 - The outbound client doesn't stream, so a remote reply arrives whole.
-- Cancel is best effort: a run on another replica can't be stopped.
+- A message on a thread with a run in progress fails its task, with no busy error code.
 - The A2A routes add no auth scheme of their own; they use the identity headers, as AG-UI does.
   The card advertises one (see [XAA](../../docs/concepts/xaa.md)), and the gateway enforces it.
 - Locally, a remote instance sees every delegating user as its `DEFAULT_USER` (the delegating
@@ -347,6 +348,6 @@ Keep these limits in mind when you use the plugin.
   `a2a_input_required`, any answer reaches the remote as a decline, and the credential has to be
   connected on the remote instance.
 - A task whose run was cut off without recording its end (a crash; a clean shutdown records it
-  `canceled`) stays `working` until it expires. It doesn't block its context: a new task adopts
-  its open input on the next message.
+  `canceled`) stays `working` until it expires. Its context stays busy until the thread's record
+  reads `stale` (45 seconds); then a new task adopts its open input on the next message.
 - Numbers in DataParts come back as floats (protobuf `Value`).

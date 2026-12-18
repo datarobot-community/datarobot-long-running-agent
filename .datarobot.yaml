@@ -1,8 +1,10 @@
-# Rename `my-agent` (workload and artifact) before your first deploy. `task deploy` writes
-# `useCaseId` and the infra outputs block below from the Pulumi stack (docs/concepts/resources.md).
-# The first `dr workload up` creates the workload and writes its `workloadId` to this file:
+# Rename `my-agent` (workload and artifact) before your first deploy. `$NAME` values are filled
+# from the environment by `dr workload up`: `task deploy` sets the Pulumi stack's outputs
+# (DATAROBOT_USE_CASE_ID, MEMORY_SPACE_ID, ...) and loads .env, so no id is written here
+# (docs/concepts/resources.md). The first `dr workload up` writes `workloadId` to this file:
 # commit it, since later deploys read it to find the workload. Without it, `up` creates a new one.
 name: my-agent
+useCaseId: $DATAROBOT_USE_CASE_ID
 importance: low # low | moderate | high | critical
 artifact:
   name: my-agent
@@ -18,9 +20,8 @@ artifact:
           - name: main
             environmentVars:
               - source: api-key
-              # LLM_MODEL, LLM_WORKLOAD_ID and PLUGINS come from .env, in the infra outputs block below,
-              # so the workload runs what local runs use. Any setting can go here as an entry like the
-              # ones below; its env var overrides workflow.yaml (docs/reference/configuration.md).
+              # Any setting can go here as an entry like the ones below; its env var overrides
+              # workflow.yaml (docs/reference/configuration.md).
               # Literals spell out `source: string`: the server stores it, and dr 0.15.0 counts an
               # entry without it as a change, so a repeat `dr workload up` is never up to date.
               # OTLP export to DataRobot (WORKLOAD_ID is set by the platform). Message
@@ -35,12 +36,46 @@ artifact:
               - source: string
                 name: OTEL_LOGS_ENABLED
                 value: "true"
-              # Mem0 long-term memory (plugins/mem0/README.md): list mem0 in PLUGINS in .env. `task deploy`
-              # then creates its memory space and writes MEM0_SPACE_ID below.
-              # Pulumi stack outputs with env-var names (MEMORY_SPACE_ID, ...), written by `task deploy`.
-              # Each run rewrites the lines between the markers, so declare these names nowhere else.
-              # >>> infra outputs: written by `pulumi up` (infra/__main__.py). Don't edit by hand.
-              # <<< infra outputs
+              # The deployed Pulumi stack's outputs (infra/__main__.py), set by `task deploy`.
+              # `${NAME:-}` sends an empty value when unset, which the app reads as unset.
+              - source: string
+                name: MEMORY_SPACE_ID
+                value: $MEMORY_SPACE_ID
+              # Mem0 long-term memory (plugins/mem0/README.md): list mem0 in PLUGINS in .env, and
+              # `task deploy` creates its memory space.
+              - source: string
+                name: MEM0_SPACE_ID
+                value: ${MEM0_SPACE_ID:-}
+              # OAuth providers (docs/guides/oauth-apps.md): list oauth in PLUGINS in .env, and
+              # `task deploy` creates one per provider whose client ID and secret are in .env.
+              - source: string
+                name: OAUTH_PROVIDERS
+                value: ${OAUTH_PROVIDERS:-}
+              # A dr-credential reference to the credential holding SESSION_SECRET_KEY from .env.
+              - source: string
+                name: SESSION_SECRET_KEY
+                value: ${SESSION_SECRET_KEY_CREDENTIAL:-}
+              # From .env, so the workload runs what local runs use.
+              - source: string
+                name: LLM_MODEL
+                value: ${LLM_MODEL:-}
+              - source: string
+                name: LLM_WORKLOAD_ID
+                value: ${LLM_WORKLOAD_ID:-}
+              - source: string
+                name: PLUGINS
+                value: ${PLUGINS:-}
+              - source: string
+                name: A2A_PUBLIC_CARD
+                value: ${A2A_PUBLIC_CARD:-}
+              - source: string
+                name: A2A_PUBLIC_CARD_SKILLS
+                value: ${A2A_PUBLIC_CARD_SKILLS:-}
+              # Where registry subagents look cards up; on the Agent Runtime Grid, /discovery/agentCards/
+              # (docs/guides/deployment.md#on-the-agent-runtime-grid).
+              - source: string
+                name: AGENT_CARD_REGISTRY_PATH
+                value: ${AGENT_CARD_REGISTRY_PATH:-}
             imageBuildConfig:
               dockerfile:
                 source: provided

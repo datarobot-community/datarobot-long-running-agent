@@ -1,4 +1,4 @@
-"""The run limits plugin's delegation caps (DEL-5, GOV-3): fan-out per model turn, and one
+"""The run limits plugin's delegation caps: fan-out per model turn, and one
 level of subagent depth. Each fake model response reports 8 tokens."""
 
 from __future__ import annotations

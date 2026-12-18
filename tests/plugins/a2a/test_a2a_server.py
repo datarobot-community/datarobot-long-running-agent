@@ -10,6 +10,7 @@ import asyncio
 import json
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -21,10 +22,11 @@ from a2a.types import Message, Role, SendMessageRequest, Task, TaskState
 from backend.platform.identity import scope_for
 from backend.server.factory import create_app
 from plugins.a2a import A2APlugin
+from plugins.a2a.tasks import TaskRecords
 from tests.conftest import fake_settings
 from tests.fakes.a2a import DIALECTS, V03, V10, Dialect, get_task, rpc, send, stream
 from tests.fakes.gateway import _DONE, _USAGE, FakeGateway, _chunk, _sse, ok, status, tool_call
-from tests.fakes.runner_rig import FAST, install
+from tests.fakes.runner_rig import FAST, hold_calls, install
 
 ALICE = {"x-datarobot-user-id": "alice@example.com"}
 BOB = {"x-datarobot-user-id": "bob@example.com"}
@@ -454,8 +456,6 @@ async def test_new_message_on_a_pending_context_is_rejected(b, gateway):
 
 
 def records(b: B):
-    from plugins.a2a.tasks import TaskRecords
-
     return TaskRecords(b.services.store)
 
 
@@ -919,6 +919,161 @@ async def test_cancel_a_running_task(b, gateway, metric_reader):
     assert V10.state(canceled) == "canceled"
     assert V10.state(result(await get_task(b.client, V10, started["id"]), V10)) == "canceled"
     assert counters(metric_reader).get("failed") == [({"error.type": "cancelled"}, 1)]
+
+
+async def test_cancel_from_another_replica_stops_a_running_task_at_its_next_beat(make, gateway, monkeypatch, no_gc):
+    """A third replica reads the task working, then canceled once its run's next beat reads the mark."""
+    from backend.platform import threads as threads_mod
+    from tests.fakes.gateway import stall_mid_stream
+
+    monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 0.01)
+    a, b, c = make(), make(), make()  # the task's owner, its canceller and a reader
+    gateway.script(stall_mid_stream("Partial"))
+    body = {"message": V10.message(V10.text("slow")), "configuration": {"returnImmediately": True}}
+    task = result(await rpc(a.client, "SendMessage", body, dialect=V10), V10)
+    await gateway.called()  # the run on replica a streams, then stalls
+    assert V10.state(result(await get_task(c.client, V10, task["id"]), V10)) == "working"
+    assert "result" in await rpc(b.client, "CancelTask", {"id": task["id"]}, dialect=V10)
+    assert await settled_on(c, task["id"]) == "canceled"
+
+
+@pytest.mark.parametrize(("answer", "state"), [(ok("Done."), "completed"), (SEND, "input-required")])
+async def test_cancel_from_another_replica_that_no_beat_reads_leaves_the_task_as_it_ends(make, gateway, answer, state):
+    """The task ends before its run's next beat reads the cancel: it ends as without the cancel."""
+    a, b, c = make(), make(), make()  # the task's owner, its canceller and a reader
+    released = asyncio.Event()
+
+    async def held(request):  # the model answers once the cancel has landed
+        await released.wait()
+        return answer(request)
+
+    gateway.script(held)
+    body = {"message": V10.message(V10.text("Tell Ada hi")), "configuration": {"returnImmediately": True}}
+    task = result(await rpc(a.client, "SendMessage", body, dialect=V10), V10)
+    await gateway.called()  # the run on replica a waits on the model
+    assert "result" in await rpc(b.client, "CancelTask", {"id": task["id"]}, dialect=V10)
+    released.set()
+    assert await settled_on(c, task["id"]) == state
+
+
+async def test_cancel_before_a_submitted_tasks_run_records_itself_is_refused(make, gateway, monkeypatch):
+    """The cancel reaches another replica before the task's run has recorded itself: no run to
+    stop yet (-32002, sent again by the client), and the task runs on."""
+    a, b, c = make(), make(), make()  # the task's owner, its canceller and a reader
+    gateway.script(ok("Done."))
+    _, answered = hold_calls(monkeypatch, a.services.threads, "start_run")  # A records the run once the cancel answered
+    body = {"message": V10.message(V10.text("slow")), "configuration": {"returnImmediately": True}}
+    task = result(await rpc(a.client, "SendMessage", body, dialect=V10), V10)
+    refused = await rpc(b.client, "CancelTask", {"id": task["id"]}, dialect=V10)
+    assert refused["error"]["code"] == NOT_CANCELABLE
+    answered.set()
+    assert await settled_on(c, task["id"]) == "completed"
+
+
+async def test_a_message_on_a_context_busy_on_another_replica_fails_its_task_with_no_error_log(make, gateway, caplog):
+    """A busy refusal fails the task, but nothing broke: no ERROR record, no traceback."""
+    from tests.fakes.gateway import stall_headers
+
+    a, b = make(), make()
+    gateway.script(stall_headers())
+    body = {"message": V10.message(V10.text("slow")), "configuration": {"returnImmediately": True}}
+    first = result(await rpc(a.client, "SendMessage", body, dialect=V10), V10)
+    await gateway.called()  # the run on replica a waits on the model
+    again = {"message": V10.message(V10.text("again"), context_id=first["contextId"])}
+    task = result(await rpc(b.client, "SendMessage", again, dialect=V10), V10)
+    assert V10.state(task) == "failed" and "already has a run in progress" in V10.status_text(task)
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == []
+
+
+async def test_a_message_while_a_resume_runs_on_another_replica_answers_still_running(make, gateway, monkeypatch):
+    """The resume's run holds the thread's record, so any replica turns the message away and
+    leaves the interrupts it answers to it."""
+    a, b = make(), make()
+    task = await pause(a, gateway, V10)
+    threads, recorded, release = a.services.threads, asyncio.Event(), asyncio.Event()
+    start_run = threads.start_run
+
+    async def held(*args, **kwargs):  # the record reads running; the graph hasn't resumed yet
+        run = await start_run(*args, **kwargs)
+        recorded.set()
+        await release.wait()
+        return run
+
+    monkeypatch.setattr(threads, "start_run", held)
+    answer = {"message": V10.message(V10.text("approve"), task_id=task["id"])}
+    resume = asyncio.create_task(rpc(a.client, "SendMessage", answer, dialect=V10))
+    await recorded.wait()
+    again = {"message": V10.message(V10.text("again"), context_id=task["contextId"])}
+    refused = await rpc(b.client, "SendMessage", again, dialect=V10)
+    assert "still running" in refused.get("error", {}).get("message", ""), refused
+    release.set()
+    assert V10.state(result(await resume, V10)) == "completed"
+
+
+async def test_a_resume_refused_as_busy_keeps_the_task_awaiting_its_input(b, gateway, fake, monkeypatch):
+    """A run started on the thread meanwhile (another replica, or AG-UI): the resume answers an
+    error and gives its claim back, never reading failed meanwhile, so the same answer resumes the
+    task once that run ends."""
+    task = await pause(b, gateway, V10)
+    [session] = fake.live("//da-thread/")
+    paused = dict(session.metadata)
+    session.metadata.update(status="running", run_id="other", heartbeat_at=datetime.now(UTC).isoformat())
+    held, release = hold_calls(monkeypatch, TaskRecords, "unclaim")
+    answer = {"message": V10.message(V10.text("approve"), task_id=task["id"])}
+    resume = asyncio.create_task(rpc(b.client, "SendMessage", answer, dialect=V10))
+    await held.wait()  # the claim is being given back
+    assert V10.state(result(await get_task(b.client, V10, task["id"]), V10)) == "working"
+    release.set()
+    refused = await resume
+    assert "run in progress" in refused.get("error", {}).get("message", ""), refused
+    assert V10.state(result(await get_task(b.client, V10, task["id"]), V10)) == "input-required"
+    session.metadata.update(paused)  # that run ended
+    assert V10.state(result(await rpc(b.client, "SendMessage", answer, dialect=V10), V10)) == "completed"
+
+
+async def test_a_cancel_meeting_a_resume_refused_as_busy_is_refused(make, gateway, fake, monkeypatch):
+    """The resume is refused while the cancel waits on its start: the task still awaits its input."""
+    plugin = A2APlugin()
+    b = make([plugin])
+    task = await pause(b, gateway, V10)
+    [session] = fake.live("//da-thread/")
+    session.metadata.update(status="running", run_id="other", heartbeat_at=datetime.now(UTC).isoformat())
+    held, release = hold_calls(monkeypatch, b.services.threads, "start_run")
+    answer = {"message": V10.message(V10.text("approve"), task_id=task["id"])}
+    resume = asyncio.create_task(rpc(b.client, "SendMessage", answer, dialect=V10))
+    await held.wait()
+    cancel = asyncio.create_task(rpc(b.client, "CancelTask", {"id": task["id"]}, dialect=V10))
+    worker = plugin._handler.live[task["id"]].worker
+    for _ in range(300):  # until the cancel waits on the resume's start
+        if worker.cancelling():
+            break
+        await asyncio.sleep(0.01)
+    release.set()
+    refused = (await cancel)["error"]
+    assert refused["code"] == NOT_CANCELABLE and "(its context has a run in progress)" in refused["message"]
+    assert "run in progress" in (await resume)["error"]["message"]
+    assert V10.state(result(await get_task(b.client, V10, task["id"]), V10)) == "input-required"
+
+
+async def test_cancel_of_a_working_task_with_no_run_in_progress_is_refused(b, fake):
+    scope, task_id, context_id = scope_for(ALICE["x-datarobot-user-id"]), str(uuid.uuid4()), str(uuid.uuid4())
+    # Its replica recorded the task's run and ended it, then died before the task's own end write.
+    await records(b).create(scope, task_id, context_id)
+    run = await b.services.threads.start_run(scope, context_id, task_id, [])
+    await b.services.threads.finish_run(run, "error")
+    error = (await rpc(b.client, "tasks/cancel", {"id": task_id}))["error"]
+    assert error["code"] == NOT_CANCELABLE and "no run in progress" in error["message"]
+    assert not [s for s in fake.live("//da-thread/") if s.metadata.get("cancel_run_id")]  # nothing marked
+
+
+async def settled_on(b: B, task_id: str) -> str:
+    """The task's state once it leaves ``working``, as replica ``b`` reads it."""
+    for _ in range(300):
+        state = V10.state(result(await get_task(b.client, V10, task_id), V10))
+        if state != "working":
+            return state
+        await asyncio.sleep(0.01)
+    return state
 
 
 # ── telemetry and the AG-UI path ──

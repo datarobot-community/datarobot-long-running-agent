@@ -391,7 +391,7 @@ async def test_the_ask_renders_as_a_tool_approval(store):
     assert resume == {pending.id: {"decisions": [{"type": "approve"}]}}
 
 
-# ── retries (RES-1) ──
+# ── retries ──
 
 
 def status_error(code: int) -> httpx.HTTPStatusError:

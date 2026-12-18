@@ -16,7 +16,13 @@ from backend.platform.doc_store import MemoryDocStore
 from core.storage import APP_SCOPE
 from plugins.oauth.connections import FLOW_NAMESPACE, FLOW_TTL, DisplayNames, FlowSweep, OAuthConnections, _flow_id
 from plugins.oauth.routes import CALLBACK_PATH, CallbackQueryRedactor
-from tests.fakes.oauth import PROVIDER_ID, SCOPE_U, FakeAsyncOAuth, oauth_app_fixture  # noqa: F401 - the oauth_app fixture
+from tests.fakes.oauth import (  # noqa: F401 - the oauth_app fixture
+    PROVIDER_ID,
+    SCOPE_U,
+    FakeAsyncOAuth,
+    fake_service,
+    oauth_app_fixture,
+)
 from tests.plugins.oauth.test_oauth_connections import REDIRECT, Clock, params_for
 
 A = "user:a"
@@ -101,7 +107,8 @@ def conns(memory):
     store = MemoryDocStore(memory)
     platform = PlatformOAuth(FakeAsyncOAuth([PROVIDER_ID]), {"github": PROVIDER_ID}, store)
     clock = Clock()
-    return OAuthConnections(platform, store, DisplayNames(), clock), store, clock
+    service = fake_service(lambda: platform.component)
+    return OAuthConnections(platform, store, DisplayNames(), clock, service=service), store, clock
 
 
 async def test_status_treats_a_dropped_authorization_as_disconnected(conns, monkeypatch):
@@ -157,7 +164,8 @@ def sweeping(memory):
     platform = PlatformOAuth(FakeAsyncOAuth([PROVIDER_ID]), {"github": PROVIDER_ID}, store)
     clock = Clock()
     sweep = FlowSweep(every=60, limit=3)
-    return OAuthConnections(platform, store, DisplayNames(), clock, sweep), store, clock
+    service = fake_service(lambda: platform.component)
+    return OAuthConnections(platform, store, DisplayNames(), clock, sweep, service=service), store, clock
 
 
 async def flows(store) -> set[str]:

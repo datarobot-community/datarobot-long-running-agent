@@ -208,3 +208,15 @@ def test_named_blocks_are_a_map_by_key(tmp_path, servers, error):
 def test_a_list_of_blocks_is_refused(tmp_path):
     with pytest.raises(ValueError, match="hub.servers: a list of blocks; use a map"):
         load(tmp_path / "missing.yaml", [Plugin("hub", Listed)])
+
+
+def test_app_token_falls_back_to_the_workload_token(tmp_path, monkeypatch):
+    import backend.config
+
+    settings = load_settings([], tmp_path / "none.yaml", {"DATAROBOT_ENDPOINT": ENV["DATAROBOT_ENDPOINT"]})
+    monkeypatch.setattr(backend.config, "workload_token", lambda: None)
+    with pytest.raises(RuntimeError, match="DATAROBOT_API_TOKEN"):
+        settings.app_token
+    monkeypatch.setattr(backend.config, "workload_token", lambda: "workload-token")
+    assert settings.app_token == "workload-token"
+    assert load_settings([], tmp_path / "none.yaml", ENV).app_token == "t"

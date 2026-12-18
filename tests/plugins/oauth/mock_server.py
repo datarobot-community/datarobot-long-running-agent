@@ -16,16 +16,19 @@ which is never logged or echoed):
 
 * ``GET providers/?ids=``: the mock provider (``MOCK_PROVIDER_ID``, default ``mock-github``).
 * ``POST providers/{id}/authorize/?redirect_uri=&state=``: ``{state, redirectUrl}`` pointing at
-  this server's consent page; 404 for an unknown provider.
+  this server's consent page, and the sign-in in the ``_dr_oauth_sess`` cookie, as the service keeps
+  it: one per provider, so a second authorize replaces the first; 404 for an unknown provider.
 * ``POST providers/callback/ {providerId, code, state}``: a new authorization plus the user's
-  profile; 400 for an unknown or reused code.
+  profile; 400 for an unknown or reused code, or without the flow's cookie. The cookie is deleted
+  either way, as the service drops it before checking it.
 * ``POST authorizedProviders/{id}/token/``: a fresh access token (``MOCK_TOKEN_TTL`` seconds,
   default 3600); 404 when the authorization is unknown, 410 when it was revoked.
 * ``GET authorizedProviders/{id}/userinfo/``: the profile, with the same 404/410.
 
 The browser's part: ``GET /authorize`` (consent page) and ``GET /authorize/decision?allow=1|0``,
 which redirects to ``redirect_uri`` with ``code`` and ``state`` (or ``error=access_denied``).
-The provider's API: ``GET /user/repos`` (Bearer access token, 401 otherwise).
+The provider's API: ``GET /user/repos`` (Bearer access token, 401 otherwise). ``GET /health``
+answers once the server is up, as the app's does.
 
 Test hooks (mock only): ``POST /admin/revoke`` invalidates every access token and marks every
 authorization revoked (so the token route answers 410); ``?status=404`` deletes them instead.
@@ -43,12 +46,13 @@ from html import escape
 from typing import Any
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 PROVIDER_ID = os.getenv("MOCK_PROVIDER_ID", "mock-github")
 CLIENT_ID = "mock-client"
 TOKEN_TTL = int(os.getenv("MOCK_TOKEN_TTL", "3600"))
+SESSION_COOKIE = "_dr_oauth_sess"
 USER = {"sub": "mock-octocat", "email": "octocat@example.com", "name": "Mona Octocat", "nickname": "octocat"}
 CREATED = "2026-10-01T00:00:00Z"
 REPOS = ["agent-demo", "deepagent-experiment", "oauth-plugin-demo", "dotfiles", "advent-of-code"]
@@ -119,24 +123,30 @@ async def providers(request: Request) -> dict[str, Any]:
 
 @api.post("/providers/{provider_id}/authorize/")
 async def authorize_url(
-    provider_id: str, request: Request, redirect_uri: str, state: str | None = None
+    provider_id: str, request: Request, response: Response, redirect_uri: str, state: str | None = None
 ) -> dict[str, str]:
     _known_provider(provider_id)
     state = state or secrets.token_urlsafe(16)
     flows[state] = {"provider_id": provider_id, "redirect_uri": redirect_uri}
+    response.set_cookie(SESSION_COOKIE, state)  # one provider here, so the cookie holds its state alone
     query = urlencode({"client_id": CLIENT_ID, "redirect_uri": redirect_uri, "state": state, "scope": "repo"})
     return {"state": state, "redirectUrl": f"{str(request.base_url).rstrip('/')}/authorize?{query}"}
 
 
 @api.post("/providers/callback/")
-async def callback(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+async def callback(request: Request, body: dict[str, Any] = Body(...)) -> JSONResponse:
     _known_provider(body.get("providerId", ""))
     grant = codes.pop(body.get("code") or "", None)
-    if grant is None or grant["state"] != body.get("state") or grant["provider_id"] != body.get("providerId"):
-        raise HTTPException(400, "Invalid authorization code")
-    auth_id = "auth-" + secrets.token_hex(6)
-    authorizations[auth_id] = {"status": "active", "created_at": _now().isoformat()}
-    return {"authorizedProvider": _authorization(auth_id), "userInfo": USER}
+    if request.cookies.get(SESSION_COOKIE) != body.get("state"):
+        reply = JSONResponse({"detail": "No sign-in in progress for this state"}, 400)
+    elif grant is None or grant["state"] != body.get("state") or grant["provider_id"] != body.get("providerId"):
+        reply = JSONResponse({"detail": "Invalid authorization code"}, 400)
+    else:
+        auth_id = "auth-" + secrets.token_hex(6)
+        authorizations[auth_id] = {"status": "active", "created_at": _now().isoformat()}
+        reply = JSONResponse({"authorizedProvider": _authorization(auth_id), "userInfo": USER})
+    reply.delete_cookie(SESSION_COOKIE)
+    return reply
 
 
 @api.post("/authorizedProviders/{auth_id}/token/")
@@ -156,6 +166,11 @@ async def userinfo(auth_id: str) -> dict[str, Any]:
 
 
 app.include_router(api)
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 @app.get("/authorize", response_class=HTMLResponse)

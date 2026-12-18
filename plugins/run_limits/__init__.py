@@ -1,4 +1,4 @@
-"""Run limits plugin: per-run ceilings, so a run that goes wrong stops itself (BUD-3, BUD-4).
+"""Run limits plugin: per-run ceilings, so a run that goes wrong stops itself.
 
 The ``run_limits`` section of workflow.yaml overrides some of the defaults below (``tokens:
 500000``); the rest keep theirs. An unknown key or a value that isn't positive fails at startup.

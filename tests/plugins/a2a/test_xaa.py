@@ -302,7 +302,7 @@ async def test_okta_sdk_exchange_goes_through_the_client_and_its_retries():
 
 
 async def test_run_tokens_reuse_an_exchanged_token_for_at_most_max_age():
-    """IDN-7: an exchanged token is reused for ``max_age`` seconds after the exchange, then the
+    """An exchanged token is reused for ``max_age`` seconds after the exchange, then the
     next call exchanges again. A token without a readable ``exp`` is never reused."""
     now = [100.0]
     made: list[str] = []

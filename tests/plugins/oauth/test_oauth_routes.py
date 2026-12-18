@@ -57,6 +57,7 @@ async def test_callback_stores_the_authorization_only(rig):
     page = await rig.callback(state)
     assert page.status_code == 200 and '"ok": true' in page.text and "BroadcastChannel" in page.text
     assert "window.opener.postMessage(msg, window.location.origin)" in page.text
+    assert page.headers["referrer-policy"] == "no-referrer"
     doc = await store(rig).get(NAMESPACE, SCOPE_U, "github")
     assert set(doc) == {"authorization_id", "account", "connected_at"} and doc["account"] == "mona@example.com"
     assert await store(rig).get(FLOW_NAMESPACE, APP_SCOPE, _flow_id(state)) is None

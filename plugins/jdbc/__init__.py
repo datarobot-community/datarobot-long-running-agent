@@ -81,7 +81,7 @@ class JdbcPlugin:
             backends = build_backends(
                 sources,
                 endpoint=settings.datarobot_endpoint,
-                token=settings.datarobot_api_token,
+                token=settings.app_token,
                 transport=self.transport,
                 retry_transport=context.retry_transport,
             )

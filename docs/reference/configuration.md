@@ -17,7 +17,7 @@ one: `MCP_SERVERS_JIRA_URL` for `mcp.servers.jira.url`.
 | `slash_builtins` | `SLASH_BUILTINS` | `all` | The chat UI's built-in slash commands: `all`, `none`, or a list of the ones to keep, such as `[new, help]` (see [Slash commands](../guides/customizing.md#slash-commands)) |
 | `credentials.resolvers` | `CREDENTIALS_RESOLVERS` | `[env, headers, stored, platform_oauth, signin]` | Resolver order. Plugin resolvers not listed go last. See [Credentials](../guides/credentials.md) |
 | `credentials.header_providers` | `CREDENTIALS_HEADER_PROVIDERS` | `[]` | Providers read from `x-datarobot-<provider>-access-token` headers |
-| `oauth.providers` | `OAUTH_PROVIDERS` (JSON) | None (off) | DataRobot OAuth providers for `platform_oauth` and the oauth plugin, by name: `id` (the provider id), `display_name` (default: the name) |
+| `oauth.providers` | `OAUTH_PROVIDERS` (JSON) | None (off) | DataRobot OAuth providers for `platform_oauth` and the oauth plugin, by name: `id` (the provider id), `display_name` (default: the name). With `oauth` in `PLUGINS`, `task start` and `task deploy` write `OAUTH_PROVIDERS`, so list your own providers in `workflow.yaml` |
 | `xaa.trusted_issuer` | `XAA_TRUSTED_ISSUER` | Unset (off) | The Okta org. The only issuer outbound [XAA](../concepts/xaa.md#settings) sends a user's token to |
 | `xaa.exchange_audience`, `xaa.token_url`, `xaa.token_audience`, `xaa.scopes` | `XAA_EXCHANGE_AUDIENCE`, `XAA_TOKEN_URL`, `XAA_TOKEN_AUDIENCE`, `XAA_SCOPES` | Unset, `[read_data]` | This agent's own XAA flow: what its card publishes and callers' tokens are checked against. `exchange_audience` and `token_url` go together |
 | `xaa.token_endpoint_auth_method` | `XAA_TOKEN_ENDPOINT_AUTH_METHOD` | `private_key_jwt` | The only value |
@@ -30,7 +30,7 @@ These settings apply to every deployment.
 
 | Key | Env var | Default | Purpose |
 |---|---|---|---|
-| `datarobot_endpoint` / `datarobot_api_token` | `DATAROBOT_ENDPOINT` / `DATAROBOT_API_TOKEN` | Required | DataRobot API base URL (the `/api/v2` form) and API token. On a workload, the `api-key` env source injects them |
+| `datarobot_endpoint` / `datarobot_api_token` | `DATAROBOT_ENDPOINT` / `DATAROBOT_API_TOKEN` | Required; the token not with workload identity | DataRobot API base URL (the `/api/v2` form) and API token. On a workload, the platform injects the endpoint and the `api-key` env source the token. Without a token the app uses the workload identity token ([Workload identity](../concepts/workload-identity.md)) |
 | `llm_model` | `LLM_MODEL` | `anthropic/claude-haiku-4-5-20251001` | [LLM Gateway](https://docs.datarobot.com/en/docs/agentic-ai/genai-code/dr-llm-gateway.html) model, or with `LLM_WORKLOAD_ID` or `LLM_BASE_URL`, the model name that server expects (sent as it is) |
 | `llm_workload_id` | `LLM_WORKLOAD_ID` | Unset | Call the LLM served by this DataRobot workload (a custom model or NIM) at `{DATAROBOT_ENDPOINT}/endpoints/workloads/<id>/v1` instead of the LLM Gateway. Not `WORKLOAD_ID`, the agent's own workload |
 | `llm_base_url` | `LLM_BASE_URL` | Unset | Any OpenAI-compatible base URL, for a workload the URL above can't reach (such as one behind a per-enclave host). Wins over `LLM_WORKLOAD_ID`. Called with `DATAROBOT_API_TOKEN` |
@@ -48,7 +48,7 @@ These settings choose the memory space and tune how it is used.
 
 | Key | Env var | Default | Purpose |
 |---|---|---|---|
-| `memory_space_id` | `MEMORY_SPACE_ID` | Required | The app's memory space. Pulumi creates it: `task start` writes the dev stack's to `.env`, `task deploy` the deployed stack's to `.datarobot.yaml` ([Resources](../concepts/resources.md)). Unset, the app fails at start-up |
+| `memory_space_id` | `MEMORY_SPACE_ID` | Required | The app's memory space. Pulumi creates it: `task start` writes the dev stack's to `.env`, `task deploy` passes the deployed stack's to `$MEMORY_SPACE_ID` in `.datarobot.yaml` ([Resources](../concepts/resources.md)). Unset, the app fails at start-up |
 | `storage` | `STORAGE` | `memory` | The [storage](../concepts/storage.md) implementation. `memory` (the Memory Service) is the only value; any other fails at startup |
 | `cached_threads` | `CACHED_THREADS` | `256` | Threads whose checkpoint log stays replayed in process memory |
 | `memory_call_counts` | `MEMORY_CALL_COUNTS` | Off | `true` counts Memory Service calls per endpoint (`GET /api/debug/memory-calls`). The route is unauthenticated, so never set it on a workload |
@@ -133,7 +133,7 @@ Each plugin's README lists its settings:
 
 | Plugin | Section | Env vars |
 |---|---|---|
-| [OAuth](../../plugins/oauth/README.md#configuration) | core `oauth` (`providers` required) | `OAUTH_*`, `GITHUB_API_URL` |
+| [OAuth](../../plugins/oauth/README.md#configuration) | core `oauth` (`providers` required) | `OAUTH_*`, `GITHUB_API_URL`; for `infra/` only (`dr start` asks): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `BOX_CLIENT_ID`, `BOX_CLIENT_SECRET` |
 | [MCP](../../plugins/mcp/README.md#configuration) | `mcp` | `MCP_*`, `GLOBAL_MCP_URL` |
 | [JDBC](../../plugins/jdbc/README.md#configuration) | `jdbc` | `JDBC_*` |
 | [Git repos](../../plugins/git_repos/README.md#configuration) | `git_repos` | `REPOS_*` |

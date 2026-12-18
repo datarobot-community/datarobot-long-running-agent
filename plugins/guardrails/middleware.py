@@ -23,9 +23,12 @@ guards after it, by rewriting graph state.
   ``unavailable``, never ``pass`` or ``block``. A real block at the prompt stage wins over an
   unavailable one (the run ends either way).
 - Each stage's guard metrics go out as a ``CUSTOM`` AG-UI event, ``MODERATIONS_EVENT``.
+- Metrics, one row per request: the prompt stage holds its verdicts per thread
+  (``Moderator.hold_metrics``); the response stage, or a prompt stage that ends the run,
+  releases them (``Moderator.release_metrics``). Each tool result is its own row.
 
 - Tool stage (``awrap_tool_call``, only with a ``tool_moderator``, i.e. ``guardrails.tool_moderation``):
-  on each ``ToolMessage`` a tool returns, before the model sees it (POL-1). ``block`` withholds
+  on each ``ToolMessage`` a tool returns, before the model sees it. ``block`` withholds
   it (``TOOL_WITHHELD``, ``status="error"``, same ``tool_call_id``), ``replace`` swaps its text,
   ``pass`` marks it. ``unavailable`` withholds it (``TOOL_UNCHECKED``) unless the tool config's
   ``timeout_action`` is ``score``.
@@ -83,6 +86,15 @@ TOOL_WITHHELD = "[Tool output withheld by a guardrail: {}]"
 TOOL_UNCHECKED = "[Tool output withheld: moderation was unavailable.]"
 
 
+def thread_key() -> str | None:
+    """The run's thread id, the key prompt metrics wait under."""
+    try:
+        key = (get_config().get("configurable") or {}).get("thread_id")
+    except RuntimeError:  # outside a runnable context (unit tests calling the hook directly)
+        return None
+    return None if key is None else str(key)
+
+
 def in_subgraph() -> bool:
     try:
         namespace = (get_config().get("configurable") or {}).get("checkpoint_ns") or ""
@@ -127,18 +139,26 @@ class GuardrailsMiddleware(AgentMiddleware):
             else:
                 updates.append(marked(user, "prompt", "pass"))
         blocks = [v for v in verdicts if v.action == "block"]
+        ends = bool(blocks) or ("unavailable" in actions and not allow)
+        self.moderator.hold_metrics(key := thread_key(), verdicts)
+        if ends:  # no response stage
+            self.moderator.release_metrics(key)
         if blocks:
             return {"messages": [*updates, blocked_reply(blocks[0].text or "", "prompt")], "jump_to": "end"}
-        if "unavailable" in actions and not allow:
+        if ends:
             return {"messages": [*updates, blocked_reply(UNAVAILABLE_REPLY, "prompt", "unavailable")], "jump_to": "end"}
         return {"messages": updates}
 
     @override
     async def aafter_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         messages = state["messages"]
-        if self.moderator is None or in_subgraph() or (answer := final_answer(messages)) is None:
+        if self.moderator is None or in_subgraph():
+            return None
+        if (answer := final_answer(messages)) is None:
+            self.moderator.release_metrics(thread_key())
             return None
         verdict = await self.moderator.response(answer.text, prompt=last_user_text(messages))
+        self.moderator.release_metrics(thread_key(), verdict)
         await report([verdict])
         if verdict.action in ("block", "replace"):
             return {"messages": [rewritten(answer, verdict.text or "", "response", verdict.action)]}
@@ -168,6 +188,7 @@ class GuardrailsMiddleware(AgentMiddleware):
                 SpanAttributes.GEN_AI_TOOL_CALL_ID: result.tool_call_id or "",
             },
         )
+        self.tool_moderator.report_metrics([verdict])
         if verdict.action == "block":
             withheld = marked(result, "tool", "block", TOOL_WITHHELD.format(verdict.text or "blocked"))
             return withheld.model_copy(update={"status": "error"})

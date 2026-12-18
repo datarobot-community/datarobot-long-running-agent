@@ -1,8 +1,8 @@
 # Tools `dr start` checks before it runs `task start`. Every entry is required.
 dr:
   name: DataRobot CLI
-  # 0.22.0: `dr workload up` links the workload to `useCaseId` on every deploy.
-  minimum-version: 0.22.0
+  # 0.26.0: `dr workload up` fills `$NAME` in .datarobot.yaml from the environment.
+  minimum-version: 0.26.0
   command: dr self version
   url: https://github.com/datarobot-oss/cli
   install:

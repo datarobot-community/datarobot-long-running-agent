@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -87,6 +88,12 @@ class FakeAsyncOAuth:
 
     async def close(self) -> None:
         self.closed = True
+
+
+def fake_service(component: Callable[[], FakeAsyncOAuth]) -> Callable[..., Any]:
+    """``OAuthConnections``' service over ``component()``, which keeps no cookies (a callable: the
+    rig's component exists only once the app is built)."""
+    return lambda cookies: nullcontext((component(), httpx.Cookies()))
 
 
 class FakeGitHub:
@@ -233,7 +240,7 @@ async def oauth_app_fixture(fake, monkeypatch, tmp_path):
             async def handle_async_request(self, request):
                 return holder["github"].transport.handle_request(request)
 
-        plugin = OAuthPlugin(github_transport=LazyTransport())
+        plugin = OAuthPlugin(github_transport=LazyTransport(), service=fake_service(lambda: holder["github"].oauth))
         plugins = [plugin, *extra_plugins]
         app = create_app(fake_settings(plugins, **{**settings, **overrides, **sections}), plugins)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app.example")

@@ -10,12 +10,12 @@ in the dome's ``moderation_config.yaml`` schema (``timeout_sec``, ``guards[]`` w
 ``tool()`` runs a tool result through the ``stage: prompt`` guards of a second config
 (``guardrails.tool_moderation``), logged and traced as stage ``tool``.
 
-Unavailable is its own outcome, never a block or a pass (POL-2). A stage is unavailable when
+Unavailable is its own outcome, never a block or a pass. A stage is unavailable when
 its adapter deadline (``timeout_sec + 1`` s) fires, when the dome raises, or when a guard that
-enforces (``block`` or ``replace``) left no score: the dome catches a guard's error or timeout
-and lets the input through, so a missing (or NaN) score is the only sign. A report-only guard
-that fails changes nothing. The dome's own ``timeout_action`` is forced to ``score``, so a
-timeout never becomes a policy block. An unavailable stage is retried after each of
+enforces (``block`` or ``replace``) left no score. The dome gets ``timeout_action`` unchanged:
+under ``score`` a failed guard lets the input through with no score; under ``block`` the dome
+blocks fail-closed, and a block from an unscored guard is unavailable too. A failing
+report-only guard changes nothing. An unavailable stage is retried after each of
 ``RETRY_DELAYS``. The YAML's ``timeout_action`` then decides (``block_unavailable``): ``block``
 withholds what wasn't checked, ``score`` lets it through (``middleware``).
 Caveats: the dome's inner guard tasks are not cancelled when the adapter deadline fires, and
@@ -23,9 +23,17 @@ no deadline can interrupt synchronous work on the event loop (tiktoken, rouge) w
 
 The dome logs and traces on its own: a ``DataRobot Guard: <name>`` span per guard (plus the
 ``datarobot.moderation.evaluate_*`` spans and guard violations on the current span), all
-under whatever span is current. Custom metrics stay off without ``MLOPS_DEPLOYMENT_ID``.
-The adapter adds one INFO line per evaluation (stage, action, latency and guard metrics,
-never the prompt or response text), a WARNING instead when the stage is unavailable, and sets
+under whatever span is current.
+
+Metrics: the dome's ``StageMetricsReporter`` (``self.metrics``) records OTel guard metrics,
+one row per request from the prompt's and response's ``Verdict.frame``; the meter provider's
+periodic reader exports them. ``hold_metrics``/``release_metrics`` pair a prompt with its
+response; ``report_metrics`` reports at once; ``close`` reports what is still held (shutdown). A
+fail-closed block turned into a pass carries a frame with the stage's blocked column cleared.
+
+The dome logs one INFO line per stage in its ``datarobot.moderation.evaluate_*`` span. The
+adapter adds one INFO line per evaluation (stage, action, latency and guard metrics), a
+WARNING instead when the stage is unavailable, and sets
 ``guardrails.<stage>.outcome`` on the current span, plus a ``guardrails.outcome`` event per
 evaluation (with the tool's name and call id for the tool stage).
 """
@@ -39,7 +47,7 @@ import socket
 import time
 import urllib.error
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, TypeVar
 from urllib.parse import urlsplit
@@ -61,6 +69,7 @@ BLOCKED_PROMPT = "[Message withheld by a guardrail.]"
 # ... and an unchecked one, when moderation was unavailable and the run did not go ahead.
 UNCHECKED_PROMPT = "[Message withheld: moderation was unavailable. Please send it again.]"
 GRACE_SEC = 1.0
+CLOSE_GRACE_SEC = 5.0  # how long shutdown waits for metric exports in flight
 RETRY_DELAYS = (1.0, 2.0)  # seconds before each retry of an unavailable stage
 ENFORCING = ("block", "replace")
 # Guards that grade a whole answer against its goal: never checked mid-stream (as the dome streams).
@@ -74,6 +83,8 @@ class Verdict:
     action: Action
     text: str | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
+    # The dome's result DataFrame of the final try, for metrics; None on timeout or dome error.
+    frame: Any = field(default=None, repr=False, compare=False)
 
 
 def load_config(raw: dict[str, Any]) -> ModerationConfig:
@@ -129,13 +140,17 @@ def _scalar(value: Any) -> Any:
     return None if isinstance(value, float) and math.isnan(value) else value
 
 
-def _verdict(result: EvaluationResult) -> Verdict:
+def _verdict(result: EvaluationResult, frame: Any = None) -> Verdict:
     metrics = {k: _scalar(v) for k, v in result.metrics.items()}
     if result.blocked:
-        return Verdict("block", result.blocked_message or "This content was blocked by a guardrail.", metrics)
+        return Verdict("block", result.blocked_message or "This content was blocked by a guardrail.", metrics, frame)
     if result.replaced and result.replacement is not None:
-        return Verdict("replace", result.replacement, metrics)
-    return Verdict("pass", None, metrics)
+        return Verdict("replace", result.replacement, metrics, frame)
+    return Verdict("pass", None, metrics, frame)
+
+
+def _frame(verdict: Verdict | None) -> Any:
+    return verdict.frame if verdict is not None else None
 
 
 class Moderator:
@@ -144,19 +159,24 @@ class Moderator:
     def __init__(self, pipeline: ModerationPipeline, config: ModerationConfig) -> None:
         self.pipeline = pipeline
         self.config = config
+        from datarobot_dome.stage_metrics import StageMetricsReporter
+
+        # None for a stand-in pipeline (tests).
+        self.metrics = StageMetricsReporter(pipeline) if hasattr(pipeline, "_pipeline") else None
         self.timeout_sec = float(config.timeout_sec)
         self.block_unavailable = str(config.timeout_action) == "block"
-        # The dome's LLMPipeline (private): timeouts must score, never block (see module doc).
-        inner = getattr(pipeline, "_pipeline", None)
-        if inner is not None:
-            from datarobot_dome.constants import GuardTimeoutAction
-
-            inner.guard_timeout_action = GuardTimeoutAction.SCORE
+        inner = getattr(pipeline, "_pipeline", None)  # the dome's LLMPipeline (private)
         # Per stage, the score columns of the guards that enforce: one missing = unavailable.
         self.enforcing: dict[str, list[tuple[str, str]]] = {"prompt": [], "response": []}
+        # Per stage, each blocking guard's name and enforced column.
+        self.blocking: dict[str, list[tuple[str, str]]] = {"prompt": [], "response": []}
+        # Per stage, the score columns of all guards, report ones too.
+        self.scoring: dict[str, list[tuple[str, str]]] = {"prompt": [], "response": []}
         thresholds: list[int | None] = []  # each enforcing response guard's streaming_character_threshold
         for stage, guards in (("prompt", "get_prescore_guards"), ("response", "get_postscore_guards")):
             for guard in getattr(inner, guards, lambda: [])():
+                if column := getattr(guard, "metric_column_name", None):
+                    self.scoring[stage].append((guard.name, column))
                 if str(guard.get_intervention_action()) not in ENFORCING:
                     continue
                 if stage == "response":
@@ -165,6 +185,12 @@ class Moderator:
                     thresholds.append(None if agentic else getattr(guard, "streaming_character_threshold", None))
                 if column := getattr(guard, "metric_column_name", None):
                     self.enforcing[stage].append((guard.name, column))
+                if inner is not None and str(guard.get_intervention_action()) == "block":
+                    self.blocking[stage].append((guard.name, inner.get_enforced_column_name(guard, guard.stage)))
+        # Per stage, the dome's blocked column (``blocked_<input column>``), counted as blocked prompts/responses.
+        self.blocked_column: dict[str, str] = (
+            {stage: f"blocked_{inner.get_input_column(stage)}" for stage in ("prompt", "response")} if inner else {}
+        )
 
         # Whether a response guard could swap the answer, so ``filters.HoldBack`` holds it back.
         self.holds_response = bool(self.guards("response")) and (
@@ -230,23 +256,82 @@ class Moderator:
         try:
             # dome's guard call returns (result, latency in seconds, dataframe).
             outcome: tuple[Any, float, Any] = await asyncio.wait_for(call(), timeout=deadline)
-            result, latency, _df = outcome
+            result, latency, frame = outcome
         except TimeoutError:
             return Verdict("unavailable", f"timed out after {deadline:g}s"), deadline
         except Exception as exc:  # noqa: BLE001 - any dome failure is "no verdict", not a crash
             return Verdict("unavailable", type(exc).__name__), 0.0  # logged: the message may echo content
-        verdict = _verdict(result)
-        if verdict.action != "block" and (missing := self._unscored(stage, verdict.metrics)):
-            return Verdict("unavailable", f"no score from {', '.join(missing)}", verdict.metrics), latency
+        verdict = _verdict(result, frame)
+        missing = self._unscored(self.enforcing[stage], verdict.metrics)
+        if (
+            verdict.action == "block"
+            and not self._policy_blocked(stage, frame, missing)
+            and self._unscored(self.scoring[stage], verdict.metrics)
+        ):
+            # The dome failed closed on a guard with no score: not a policy block. A block no
+            # failed guard explains stays a block.
+            verdict = Verdict("pass", None, verdict.metrics, self._unblocked(stage, frame))
+        if verdict.action != "block" and missing:
+            return Verdict("unavailable", f"no score from {', '.join(missing)}", verdict.metrics, frame), latency
         return verdict, latency
 
-    def _unscored(self, stage: str, metrics: dict[str, Any]) -> list[str]:
-        """Enforcing guards with no score (two guards of one type get ``_x``/``_y`` suffixes)."""
+    def _policy_blocked(self, stage: str, frame: Any, unscored: list[str]) -> bool:
+        """Whether a scored blocking guard made the block. Without a frame (a fake), assume yes."""
+        if frame is None or not hasattr(frame, "columns"):
+            return True
+        return any(
+            name not in unscored and column in frame.columns and bool(frame[column].fillna(False).any())
+            for name, column in self.blocking[stage]
+        )
+
+    def _unblocked(self, stage: str, frame: Any) -> Any:
+        """A copy of ``frame`` with the stage's blocked column cleared, so metrics don't count a pass as a block."""
+        column = self.blocked_column.get(stage)
+        if column is None or frame is None or column not in getattr(frame, "columns", ()):
+            return frame
+        frame = frame.copy()
+        frame[column] = False
+        return frame
+
+    def report_metrics(self, prompts: Sequence[Verdict] = (), response: Verdict | None = None) -> None:
+        """Report one request's guard metrics in the background."""
+        if self.metrics is not None:
+            self.metrics.report([v.frame for v in prompts], _frame(response))
+
+    def hold_metrics(self, key: Hashable, prompts: Sequence[Verdict]) -> None:
+        """Keep prompt verdicts under ``key`` until ``release_metrics``."""
+        if self.metrics is not None:
+            self.metrics.hold(key, [v.frame for v in prompts])
+
+    def release_metrics(self, key: Hashable, response: Verdict | None = None) -> None:
+        """Report the prompts ``key`` holds with the response as one request."""
+        if self.metrics is not None:
+            self.metrics.release(key, _frame(response))
+
+    async def drain(self) -> None:
+        """Wait for metric exports in flight."""
+        if self.metrics is not None:
+            await self.metrics.drain()
+
+    async def close(self, grace: float = CLOSE_GRACE_SEC) -> None:
+        """At shutdown: report the prompts still held, each alone, then wait up to ``grace`` seconds
+        for exports in flight."""
+        if self.metrics is None:
+            return
+        for key in list(self.metrics._pending):  # the reporter's held keys (private)
+            self.metrics.flush(key)
+        try:
+            await asyncio.wait_for(self.metrics.drain(), grace)
+        except TimeoutError:
+            logger.warning("Guard metrics: exports still running after %gs at shutdown", grace)
+
+    def _unscored(self, guards: list[tuple[str, str]], metrics: dict[str, Any]) -> list[str]:
+        """The guards with no score (two guards of one type get ``_x``/``_y`` suffixes)."""
 
         def scored(column: str) -> bool:
             return any((k == column or k.startswith(f"{column}_")) and v is not None for k, v in metrics.items())
 
-        return [name for name, column in self.enforcing[stage] if not scored(column)]
+        return [name for name, column in guards if not scored(column)]
 
 
 # ── messages ──

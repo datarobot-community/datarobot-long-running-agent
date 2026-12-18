@@ -14,8 +14,9 @@ ends with its request, because its wire has no id to come back with.
   clients use `tasks/resubscribe` (`SubscribeToTask` in v1.0).
 - `?after=N` on that route skips the first N events, for a client that already has them.
   Each SSE event's `id` is its index in the run, so `Last-Event-ID` works too.
-- `POST /api/threads/{id}/run/cancel` stops it. The record reads `cancelled`.
-- `POST /generate/stream` on a thread with a live run gets 409.
+- `POST /api/threads/{id}/run/cancel` stops it, from any replica ([Cancel](#cancel)). A body
+  `{"run_id": ...}` stops only that run.
+- `POST /generate/stream` on a thread with a run in progress gets 409, from any replica.
 
 The code is in `backend/server/live.py` and `AgentRunner.stream`.
 
@@ -25,9 +26,9 @@ What works from which replica:
 |---|---|---|
 | Read the record, the history | ✅ | ✅ |
 | Stream the run (`/run/events`) | ✅ from memory | ✅ from the event log, about 2s behind |
-| Cancel | ✅ | ❌ 404 |
-| 409 for a second run on the thread | ✅ | ❌ a second run can start |
-| A2A `tasks/resubscribe`, `tasks/cancel` | ✅ | ❌ |
+| Cancel, A2A `tasks/cancel` | ✅ | ✅ at the run's next heartbeat |
+| 409 for a second run on the thread | ✅ | ✅ |
+| A2A `tasks/resubscribe` | ✅ | ❌ |
 
 ## Event log
 
@@ -81,7 +82,7 @@ says why, and the UI shows it under the partial answer.
 |---|---|---|---|
 | Rollout or Ctrl+C (SIGTERM, SIGINT) | `interrupted` | when the page reconnects, seconds | The server restarted while the agent was working. Send a message to continue. (`RUN_INTERRUPTED`) |
 | Process killed (`kill -9`, OOM, node loss) | `running`, read as `stale` | up to 45 seconds after the kill | The agent stopped responding. Send a message to continue. (`RUN_STALE`) |
-| Cancel (the stop button, `POST /run/cancel`) | `cancelled` | at once | The run was cancelled. (`RUN_CANCELLED`) |
+| Cancel (the stop button, `POST /run/cancel`) | `cancelled` | at once, or at the run's next heartbeat | The run was cancelled. (`RUN_CANCELLED`) |
 | The run failed | `error` | at once | The run failed. (`RUN_ERROR`) |
 
 In every case:
@@ -121,7 +122,7 @@ open, inside the pod's 30-second grace period.
 ### Kill
 
 A killed process records nothing, so the record still says `running`. A live run refreshes
-its heartbeat every 15 seconds; a reader treats a heartbeat older than 45 seconds as `stale`.
+its heartbeat every 5 seconds; a reader treats a heartbeat older than 45 seconds as `stale`.
 
 ```mermaid
 sequenceDiagram
@@ -130,7 +131,7 @@ sequenceDiagram
   participant A as Process A
   participant S as Storage
   participant B as Process B
-  A->>S: heartbeat every 15s, log flush every 1s
+  A->>S: heartbeat every 5s, log flush every 1s
   A-->>C: events 0..8
   Note over A: kill -9
   A--xC: connection drops
@@ -144,8 +145,13 @@ sequenceDiagram
 
 ### Cancel
 
-The process lives on; only the run ends. Cancel works on the replica that runs the run (see
-the table at the top).
+The process lives on; only the run ends.
+
+| Answer | When |
+|---|---|
+| 200 | An AG-UI run live on this replica: stopped at once |
+| 202 | Any other run in progress: the [run record](runs.md) is marked, and the run's replica stops it at its next heartbeat (every 5 seconds) |
+| 404 | No run in progress, or not the named one |
 
 ```mermaid
 sequenceDiagram

@@ -5,7 +5,7 @@
   ``before_agent``, so the counters carry on.
 - **State** (``run_limits``, private: in no input or output schema, so neither a client nor the
   AG-UI state sees it) is checkpointed, so a resumed run, on any replica, continues with what it
-  has left (BUD-4). Its reducer replaces the value when an update carries ``run`` (a new run)
+  has left. Its reducer replaces the value when an update carries ``run`` (a new run)
   and otherwise adds the update's counters, so several deltas in one step all count.
 - **Counting** (``awrap_model_call``): each model response adds 1 model call, its
   ``usage_metadata.total_tokens`` and the number of tool calls it asks for.
@@ -32,15 +32,15 @@
   calls each add their own). Not seen: a remote A2A agent's own spend; live, a parallel
   sibling's spend (the siblings are summed once they return); and spend inside a subagent
   before it pauses for a human (the delta is lost with the interrupt).
-- **Fan-out** (``awrap_tool_call`` on ``task``, DEL-5): only the first ``parallel_subagents``
+- **Fan-out** (``awrap_tool_call`` on ``task``): only the first ``parallel_subagents``
   ``task`` calls of one model turn run; the rest get an error result asking the model to run
   them once these finish. A refused call runs nothing and doesn't stop the run.
-- **Interrupts** (``abefore_model``, HIT-5): a model call that is the first boundary of an
+- **Interrupts** (``abefore_model``): a model call that is the first boundary of an
   invocation (no ``before_agent`` ran) follows a resume, so it adds 1 to ``interrupts``; at the
   cap the run stops there, as at any ceiling. A wrapper can't refuse an interrupt before it is
   raised (HITL raises from ``after_model``), so the cap is "at most N pauses, then stop", and the
   tools approved in the last pause still run.
-- **Depth** (``SubagentUsage``, DEL-5 and GOV-3): one level of delegation. deepagents already
+- **Depth** (``SubagentUsage``): one level of delegation. deepagents already
   gives declarative and general-purpose subagents no ``task`` tool, and forks refuse to recurse;
   this covers a subagent that brings its own ``SubAgentMiddleware``. A model call that starts
   while a ``task`` tool runs inside the subagent aborts the subagent, whose ``task`` call gets an
@@ -229,7 +229,7 @@ class RunLimitsMiddleware(AgentMiddleware):
 
     def _resumed(self, runtime: Any) -> bool:
         """No boundary yet in this invocation: it didn't start with ``before_agent``, so it is a
-        resume after a pause for a human (HIT-5). Read before this boundary is marked."""
+        resume after a pause for a human. Read before this boundary is marked."""
         key = self._invocation(runtime)
         return key is not None and key not in self._last
 

@@ -17,9 +17,10 @@ from backend.platform.memory import ThreadSession
 from backend.platform.threads import run_status
 from backend.server.factory import build_services, create_app
 from backend.server.run_version import _canon, agent_version
+from core.storage import RunBusy
 from tests.conftest import fake_settings
 from tests.fakes.gateway import FakeGateway, ok, status, tool_call
-from tests.fakes.runner_rig import CALLER, FAST, Rig, install, run
+from tests.fakes.runner_rig import CALLER, FAST, Rig, hold_calls, install, run
 
 SEND = ("send_message", {"to": "ada@example.com", "body": "green"})
 
@@ -78,7 +79,7 @@ async def test_pause_and_resume_are_recorded(rig):
 
 
 async def test_input_is_durable_before_the_agent_answers(rig):
-    """ASY-6: a run that fails before any checkpoint still leaves its input on the thread."""
+    """A run that fails before any checkpoint still leaves its input on the thread."""
     rig.gateway.script(status(500), status(500), status(500))
     services = rig.services()
     result = await run(services, "t1", "remember this")
@@ -108,7 +109,7 @@ async def test_failed_start_write_fails_the_run_before_the_agent(rig):
 
 @pytest.mark.parametrize(
     ("kind", "before", "after"),
-    [("new", 15, 21), ("follow-up", 16, 22), ("pause", 15, 21), ("resume", 11, 16)],
+    [("new", 15, 23), ("follow-up", 16, 24), ("pause", 15, 21), ("resume", 11, 18)],
 )
 async def test_memory_calls_per_run(rig, kind, before, after):
     """Memory Service calls per run, default profile. ``before`` is d4708b3, without the record
@@ -120,7 +121,10 @@ async def test_memory_calls_per_run(rig, kind, before, after):
 
     The event log: creating it, listing the thread's older logs and one batch of events (+3),
     plus deleting the previous run's log on a thread that had one (+1). A run that streams
-    longer than ``EventLog.FLUSH_SECONDS`` posts one more batch per interval."""
+    longer than ``EventLog.FLUSH_SECONDS`` posts one more batch per interval.
+
+    deepagents' after_agent node (0.7.49) is one more checkpoint (+2) on a run that finishes;
+    a paused run never reaches it."""
     services = rig.services()
     await services.memory.space()
     messages = None
@@ -179,6 +183,58 @@ async def test_heartbeat_refreshes_a_live_run(rig, monkeypatch):
     async for _ in events:
         pass
     assert record(rig.fake)["status"] == "completed"
+
+
+@pytest.mark.parametrize("slow", ["save", "finish_run"])
+async def test_the_record_stays_fresh_until_the_runs_last_write(rig, monkeypatch, slow, no_gc):
+    """The run beats until its last write: while a slow end write (the history save of a
+    finished run, the end of a failed one) outlasts the stale window, the record reads
+    ``running``, and another replica's start is refused instead of taking the thread over."""
+    monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 0.01)
+    rig.gateway.script(*([ok("Hi.")] if slow == "save" else [status(500)] * 3))
+    services = rig.services()
+    other = rig.services()  # built now: building blocks the loop, so not inside the stale window
+    writing, release = hold_calls(monkeypatch, services.threads, slow)
+    running = asyncio.create_task(run(services, "t1", "hello"))
+    await writing.wait()
+    await asyncio.sleep(threads_mod.STALE_AFTER * threads_mod.HEARTBEAT_SECONDS * 3)
+    assert (await services.threads.run_record(CALLER.scope, "t1"))["status"] == "running"
+    with pytest.raises(RunBusy):
+        await other.threads.start_run(CALLER.scope, "t1", "r2", [{"id": "m2", "role": "user", "content": "x"}])
+    release.set()
+    await running
+    assert record(rig.fake)["status"] == ("completed" if slow == "save" else "error")
+
+
+async def test_a_failed_end_write_still_stops_the_beat(rig, monkeypatch):
+    monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 0.01)
+    rig.gateway.script(status(500), status(500), status(500))  # the run fails: finish_run ends it
+    services = rig.services()
+
+    async def storage_down(*args, **kwargs):
+        raise RuntimeError("storage down")
+
+    monkeypatch.setattr(services.threads, "finish_run", storage_down)
+    assert (await run(services, "t1", "hello")).failed
+    patches = rig.fake.calls["PATCH /api/v2/memory/{id}/sessions/{id}/"]
+    await asyncio.sleep(threads_mod.HEARTBEAT_SECONDS * 5)
+    assert rig.fake.calls["PATCH /api/v2/memory/{id}/sessions/{id}/"] == patches  # no beat outlives the run
+
+
+async def test_a_cancel_mark_after_run_finished_does_not_stop_the_save(rig, monkeypatch, no_gc):
+    """The run ends on its own from RUN_FINISHED: a mark that arrives meanwhile is too late."""
+    monkeypatch.setattr(threads_mod, "HEARTBEAT_SECONDS", 0.01)
+    rig.gateway.script(ok("Hi."))
+    services, other = rig.services(), rig.services()
+    saving, release = hold_calls(monkeypatch, services.threads, "save")
+    running = asyncio.create_task(run(services, "t1", "hello"))
+    await saving.wait()
+    assert await other.threads.request_cancel(CALLER.scope, "t1")
+    await asyncio.sleep(threads_mod.HEARTBEAT_SECONDS * 5)  # beats that see the mark
+    release.set()
+    assert (await running).finished
+    assert record(rig.fake)["status"] == "completed"
+    assert len(await history_ids(services)) == 2  # the save landed: the question and the answer
 
 
 def test_stale_is_a_running_record_whose_heartbeat_lapsed():

@@ -618,8 +618,15 @@ def test_subagent_opt_out_of_main_gate_fails_build(monkeypatch, use_profile, sou
 # Other profiles are unchanged
 
 # list(graph.nodes) and the tool set for a profile with no app tools (the test-only "bare"
-# profile, tests/conftest.py), recorded on main (f3e7c0c) when it was the "chat" profile.
-CHAT_NODES = ["__start__", "model", "tools", "PatchToolCallsMiddleware.before_agent"]
+# profile, tests/conftest.py), recorded on main (f3e7c0c) when it was the "chat" profile, plus
+# the after_agent node deepagents 0.7.49 adds.
+CHAT_NODES = [
+    "__start__",
+    "model",
+    "tools",
+    "_ParentNotifierMiddleware.after_agent",
+    "PatchToolCallsMiddleware.before_agent",
+]
 CHAT_TOOLS = {"delete", "edit_file", "execute", "glob", "grep", "ls", "read_file", "task", "write_file"}
 
 
@@ -699,7 +706,8 @@ async def test_memory_calls_per_turn(fake, monkeypatch):
     with saver.run_scope():
         await graph.ainvoke({"messages": [("user", "time?")]}, CONFIG)
     snapshot = memory.calls.snapshot()
-    # 17 on main before skills (2026-10-17). The skills before_agent node is one more
-    # super-step, so one more checkpoint: +2 appends per run, not per model call.
-    assert snapshot["total"] == 19
+    # 17 on main before skills (2026-10-17). The skills before_agent node and deepagents'
+    # after_agent node (0.7.49) are one more super-step each, so one more checkpoint each:
+    # +2 appends per run, not per model call.
+    assert snapshot["total"] == 21
     await memory.aclose()

@@ -24,7 +24,7 @@ Settings are the optional `mem0` section of `workflow.yaml`. Each key's env var 
 A malformed or negative number fails startup.
 
 With `mem0` in `PLUGINS` in `.env`, `task start` and `task deploy` have Pulumi create the plugin's
-memory space, and `task deploy` writes `PLUGINS` and `MEM0_SPACE_ID` into `.datarobot.yaml` ([Resources](../../docs/concepts/resources.md)).
+memory space, and `task deploy` passes `PLUGINS` and `MEM0_SPACE_ID` to the workload ([Resources](../../docs/concepts/resources.md)).
 
 The mem0 route needs the `ENABLE_AGENTIC_MEMORY_API` entitlement on the account of
 `DATAROBOT_API_TOKEN`; memory spaces don't, so Pulumi creates the space either way. A DataRobot
@@ -54,7 +54,7 @@ at most 1,000 characters) is searched with `filters={user_id, agent_id}`, under
 - The formatted block is recorded in a private graph state field (`mem0_recall`: the block, the
   user scope and the user message's id), so the checkpoint carries it. Later model calls that
   turn, a resume after an approval, and a replay from the checkpoint, on any replica, reuse that
-  exact block and don't search again (replay-safe context, CTX-2). Only the formatted block is
+  exact block and don't search again (replay-safe context). Only the formatted block is
   stored (at most `MEM0_MAX_CHARS`), overwritten each turn.
 - The field is in no input or output schema, so it never reaches AG-UI state, the messages or
   the saved history.

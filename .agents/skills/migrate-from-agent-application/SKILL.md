@@ -179,10 +179,9 @@ this repo's `workflow.yaml`, which ships in the image (`docs/reference/workflow-
 keys (server, agent and skill names) are lowercase letters, digits and `_`. v1's servers, agents and
 skills are added next to the ones the file ships; a single-valued key v1 also sets (`a2a.name`,
 `a2a.description`) takes v1's value. One given as an env var (`LLM_MODEL`, `PLUGINS`), and every
-secret, goes in `.env`. For a deploy, `task deploy` carries `LLM_MODEL`, `LLM_WORKLOAD_ID` and
-`PLUGINS` into `.datarobot.yaml`, and `MEM0_SPACE_ID` when `PLUGINS` lists mem0; any other `.env`
-setting needs an entry in its `environmentVars`, after the `OTEL_LOGS_ENABLED` one
-(`- source: string`, `name:`, `value:`). Secrets never go into a tracked file: tell the user to
+secret, goes in `.env`. For a deploy, `.datarobot.yaml` already reads `LLM_MODEL`,
+`LLM_WORKLOAD_ID`, `PLUGINS` and `A2A_PUBLIC_CARD*` from `.env`, and `MEM0_SPACE_ID` from the stack; any other `.env`
+setting needs an entry in its `environmentVars` (`- source: string`, `name:`, `value: ${NAME:-}`). Secrets never go into a tracked file: tell the user to
 store them as DataRobot credentials for a deploy (`docs/concepts/resources.md`).
 
 | v1 | Here |

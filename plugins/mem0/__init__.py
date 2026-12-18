@@ -83,7 +83,7 @@ class Mem0Plugin:
         settings = context.settings
         if lacks(
             settings.datarobot_endpoint,
-            settings.datarobot_api_token,
+            settings.app_token,
             ENTITLEMENT,
             transport=self.entitlement_transport,
             retry_transport=context.retry_transport,
@@ -184,7 +184,7 @@ class Mem0Plugin:
         mem0 = await asyncio.wait_for(
             client.build_client(
                 settings.enclave_endpoint,
-                settings.datarobot_api_token,
+                settings.app_token,
                 space_id,
                 search_transport=retrying(search_pool, 0),
                 other_transport=retrying(other_pool, settings.memory_retries),

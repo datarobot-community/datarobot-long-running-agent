@@ -11,7 +11,7 @@ import uvicorn
 
 import tests.plugins.mcp.mock_server as stub
 
-SECRET = "test-secret-0123456789abcdef-0123456789"
+SECRET = "test-secret-0123456789abcdef-0123456789"  # gitleaks:allow
 
 
 class StubServer:

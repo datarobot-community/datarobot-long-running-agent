@@ -20,7 +20,6 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
-from pydantic import SecretStr
 
 from core.graph import GraphParts
 from core.storage import DocStore
@@ -117,7 +116,7 @@ def build_model(settings: Settings) -> ChatOpenAI:
     endpoint = llm_endpoint(settings)
     return ResilientChatOpenAI(
         model=endpoint.model,
-        api_key=SecretStr(settings.datarobot_api_token),
+        api_key=lambda: settings.app_token,  # read per call: Settings.app_token
         base_url=endpoint.base_url,
         use_responses_api=False,
         stream_usage=True,

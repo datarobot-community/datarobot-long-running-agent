@@ -17,6 +17,9 @@ DEBUG logs (httpx, LangChain) and the server's access log aren't covered.
 
 ## Where it goes
 
+The endpoint is `DATAROBOT_OTEL_ENDPOINT`, else `OTEL_EXPORTER_OTLP_ENDPOINT` (Workload API sets it
+to its OTel relay), else `/otel` next to `DATAROBOT_ENDPOINT`.
+
 DataRobot files OTLP data under an entity, sent as the `X-DataRobot-Entity-Id` header
 (`otel_entity` in `backend/platform/telemetry.py`):
 
@@ -88,7 +91,7 @@ Counters are exported with DELTA temporality, as DataRobot's intake requires.
 
 | Metric | Type | Attributes | Meaning |
 |---|---|---|---|
-| `agent.runs.started` | counter | | Runs started, resumes included |
+| `agent.runs.started` | counter | | Runs started, resumes and starts refused as busy included |
 | `agent.runs.succeeded` | counter | | Runs that ended with `RUN_FINISHED`, paused ones included |
 | `agent.runs.failed` | counter | `error.type` | Runs that errored or were cancelled |
 | `agent.runs.active` | up/down counter | | Runs in progress on this replica |
@@ -149,8 +152,8 @@ run's config, not from agent middleware. So any graph the runner serves gets the
 `invoke_agent` attributes: `gen_ai.operation.name`, `gen_ai.agent.name`,
 `gen_ai.conversation.id` and `datarobot.session_id` (both the public thread id), `gen_ai.provider.name`,
 `datarobot.llm_gateway` (true when the agent's model is called through the LLM Gateway, false for
-`LLM_WORKLOAD_ID` or `LLM_BASE_URL`; also on `chat` spans), `error.type`, and for runs that pause
-and resume:
+`LLM_WORKLOAD_ID` or `LLM_BASE_URL`; also on `chat` spans), `error.type`, `agent.run.refused`
+(`true` for a start refused as busy, a 409: it never ran), and for runs that pause and resume:
 
 | Attribute | On | Meaning |
 |---|---|---|

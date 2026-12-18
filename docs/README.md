@@ -32,6 +32,7 @@ docs/
 - [Customize the agent](guides/customizing.md): everything in `agent/`.
 - [Write a plugin](guides/plugins.md): the hooks, the rules, the plugins that ship.
 - [Credentials](guides/credentials.md): how a tool gets a per-user token.
+- [OAuth apps](guides/oauth-apps.md): register the Google, GitHub and Box apps `dr start` asks for.
 - [Deployment](guides/deployment.md): the workload manifest, `dr workload up`, rollouts.
 
 **Concepts**
@@ -48,6 +49,7 @@ docs/
 - [Long-running agents](concepts/long-running.md): what is covered, what is left to the platform.
 - [Replay safety](concepts/replay-safety.md): tool calls that may run twice.
 - [Cross-application access](concepts/xaa.md): calling agents and MCP servers as the user (XAA).
+- [Workload identity](concepts/workload-identity.md): calling DataRobot as the workload, without an API key.
 
 **Reference**
 

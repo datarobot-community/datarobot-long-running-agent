@@ -1,4 +1,4 @@
-"""HIT-5: the run limits plugin's interrupt cap. Each resume after a pause for a human counts
+"""The run limits plugin's interrupt cap. Each resume after a pause for a human counts
 once; at the cap the run stops at its next model call, so the tools approved in the last
 pause still run but no further pause can be raised."""
 

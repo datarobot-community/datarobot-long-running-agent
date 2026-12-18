@@ -4,6 +4,9 @@
 
 These limitations apply to the base app.
 
+- With [workload identity](../concepts/workload-identity.md), PlatformOAuth and the plugins read
+  the token once, at startup: restart the workload within the token's 7 days. A memory space
+  `task deploy` created as you answers 404 to the workload's token.
 - Only the checkpointer's async API is durable. The graph always runs async, and the inherited
   sync methods touch only the in-process cache.
 - A tool call's [idempotency key](../guides/customizing.md#idempotency-key) is the same on a
@@ -19,8 +22,9 @@ These limitations apply to the base app.
   failed writes surface only when the run ends.
 - The checkpoint log relies on Memory Service event listing being append-only and ordered by
   sequence. The app never patches or deletes individual records.
-- Two replicas writing the same thread at the same moment can each append records. LangGraph
-  assumes one active run per thread, as with any checkpointer.
+- Two runs write the same thread at once only in the cases listed under
+  [Runs and replicas](#runs-and-replicas). LangGraph assumes one active run per thread, as with
+  any checkpointer.
 - deepagents' built-in filesystem lives in graph state (`StateBackend`), so files are stored with
   the checkpoints.
 - Model, Memory Service and mem0 memory calls ignore `HTTP(S)_PROXY` and `NO_PROXY`: their clients pass
@@ -44,10 +48,9 @@ These limitations apply to the base app.
 
 ## Runs and replicas
 
-- Cancel, and the 409 for a second run on a thread, work only on the replica running the run
-  ([what works from which replica](../concepts/live-runs.md)).
-- An AG-UI run and an A2A run can start on the same thread at once: neither check sees the
-  other's runs.
+- A thread stays busy (409) for 45 seconds after its run's replica dies.
+- A replica that can't refresh its run's record for 45 seconds loses the thread to the next run;
+  the first run's writes aren't fenced.
 - Nothing restarts a run. One stopped by a rollout reads `interrupted`, one whose process was
   killed reads `stale`; both continue only when the thread gets its next message.
 - A rollout drops the model or tool call in flight. A2A tasks are stopped up to 20 seconds

@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Protocol, override
+from typing import TYPE_CHECKING, Any, Protocol, override
 
 from opentelemetry import metrics, trace
 
@@ -53,7 +53,7 @@ run_ttft = _meter.create_histogram("agent.run.ttft", unit="s", description="Time
 persistence_duration = _meter.create_histogram(
     "agent.persistence.duration", unit="s", description="Memory Service time per operation"
 )
-# Pause and resume (OBS-3), by interrupt reason (the AG-UI ``reason``: tool_approval,
+# Pause and resume, by interrupt reason (the AG-UI ``reason``: tool_approval,
 # credential_required, ...). One count per distinct reason in a pause.
 runs_parked = _meter.create_counter("agent.runs.parked", description="Runs that ended paused, by interrupt reason")
 runs_resumed = _meter.create_counter("agent.runs.resumed", description="Runs started on a paused thread, by reason")
@@ -157,8 +157,18 @@ def _otlp_entity(settings: Settings, signal: str) -> str | None:
     return entity
 
 
-def _entity_headers(entity: str, settings: Settings) -> dict[str, str]:
-    return {"X-DataRobot-Api-Key": settings.datarobot_api_token, "X-DataRobot-Entity-Id": entity}
+def _entity_headers(entity: str, settings: Settings) -> dict[str, Any]:
+    """The OTLP exporters' ``headers`` and ``session``: the session reads the app token on each
+    export, since a workload identity token is refreshed (``Settings.app_token``)."""
+    import requests
+
+    def auth(request: requests.PreparedRequest) -> requests.PreparedRequest:
+        request.headers["X-DataRobot-Api-Key"] = settings.app_token
+        return request
+
+    session = requests.Session()
+    session.auth = auth
+    return {"headers": {"X-DataRobot-Entity-Id": entity}, "session": session}
 
 
 class _Stoppable(Protocol):
@@ -188,7 +198,7 @@ def _configure_metrics(settings: Settings) -> None:
     endpoint = settings.otel_endpoint
     exporter = OTLPMetricExporter(
         endpoint=f"{endpoint}/v1/metrics",
-        headers=_entity_headers(entity, settings),
+        **_entity_headers(entity, settings),
         preferred_temporality={
             Counter: AggregationTemporality.DELTA,
             UpDownCounter: AggregationTemporality.CUMULATIVE,
@@ -220,9 +230,7 @@ def span_exporter(settings: Settings, kind: str):
             return None
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-        return OTLPSpanExporter(
-            endpoint=f"{settings.otel_endpoint}/v1/traces", headers=_entity_headers(entity, settings)
-        )
+        return OTLPSpanExporter(endpoint=f"{settings.otel_endpoint}/v1/traces", **_entity_headers(entity, settings))
     logger.warning("Unknown OTEL_TRACES_EXPORTER value %r; ignored", kind)
     return None
 
@@ -338,7 +346,7 @@ def build_logger_provider(settings: Settings):
     from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
     provider = LoggerProvider(resource=resource(settings))
-    exporter = OTLPLogExporter(endpoint=f"{settings.otel_endpoint}/v1/logs", headers=_entity_headers(entity, settings))
+    exporter = OTLPLogExporter(endpoint=f"{settings.otel_endpoint}/v1/logs", **_entity_headers(entity, settings))
     provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
     return provider
 

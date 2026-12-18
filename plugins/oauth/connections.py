@@ -1,18 +1,20 @@
 """Connections and the consent flow on MemoryDocStore: the write side of ``PlatformOAuth``.
 
-Mechanics (no FastAPI): built from the ``PlatformOAuth`` resolver (its AsyncOAuth component
-and provider map), a document store and a clock.
+Mechanics (no FastAPI): built from the ``PlatformOAuth`` resolver (its provider map), an
+``OpenService`` for the consent flow's calls (``FlowClient``), a document store and a clock.
 
 Documents:
 
 * ``oauth/<user scope>/<provider> = {"authorization_id", "account", "connected_at"}``: what
   ``PlatformOAuth`` reads. The platform holds the tokens; no token value is ever stored.
-* ``oauth_flow/app/<sha256(state)> = {"scope", "provider", "session", "created_at"}``: one
-  in-flight consent, consumed once with ``take``. ``session`` is the ``OAuthFlowSession`` the
-  component returned (DR-managed flows carry no PKCE verifier, so nothing secret). The hash is
-  also the flow's public id: the browser gets it from ``start`` and the callback page echoes
-  it, so a popup's result only finishes the connect that started that flow. Abandoned flows
-  are swept opportunistically in ``start`` (``FlowSweep``: throttled and bounded).
+* ``oauth_flow/app/<sha256(state)> = {"scope", "provider", "session", "cookies", "created_at"}``:
+  one in-flight consent, consumed once with ``take``. ``session`` is the ``OAuthFlowSession`` the
+  component returned (DR-managed flows carry no PKCE verifier, so nothing secret). ``cookies`` are
+  the OAuth service's sign-in for this flow, encrypted by the service, which keeps one per
+  provider: each flow sends back only its own. The hash is also the flow's public id: the browser
+  gets it from ``start`` and the callback page echoes it, so a popup's result only finishes the
+  connect that started that flow. Abandoned flows are swept opportunistically in ``start``
+  (``FlowSweep``: throttled and bounded).
 
 Logging names the provider and exception types only: never the state, code, scope or an
 exception's text (``datarobot.auth`` puts response bodies into its messages).
@@ -23,11 +25,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+import httpx
+
+from core.proxies import RetryTransportFactory, transports
 from core.storage import APP_SCOPE, DocStore
 
 logger = logging.getLogger(__name__)
@@ -84,6 +90,36 @@ class FlowSweep:
         return True
 
 
+# Opens the OAuth service for one flow step with that flow's cookies: the component, and the cookies after.
+OpenService = Callable[[Mapping[str, str]], AbstractAsyncContextManager[tuple[Any, httpx.Cookies]]]
+
+
+@dataclass(frozen=True)
+class FlowClient:
+    """An ``OpenService`` with a client of its own per flow step, set up like ``PlatformOAuth``'s
+    shared client, whose one cookie jar would mix the flows."""
+
+    endpoint: str
+    api_token: str = field(repr=False)
+    retry_transport: RetryTransportFactory | None = None
+    transport: httpx.AsyncBaseTransport | None = None  # tests
+
+    @asynccontextmanager
+    async def __call__(self, cookies: Mapping[str, str]) -> AsyncGenerator[tuple[Any, httpx.Cookies]]:
+        from datarobot.auth.datarobot.oauth import AsyncOAuth
+
+        async with httpx.AsyncClient(
+            **transports(self.retry_transport, test_transport=self.transport),
+            headers={"Authorization": f"Bearer {self.api_token}"},
+            follow_redirects=True,
+            cookies=dict(cookies),
+        ) as http:
+            yield (
+                AsyncOAuth(datarobot_endpoint=self.endpoint, datarobot_api_token=self.api_token, http_client=http),
+                http.cookies,
+            )
+
+
 # The flows use DocStore's read-once ``take`` and ``list``.
 FlowStore = DocStore
 
@@ -129,9 +165,12 @@ class OAuthConnections:
         names: DisplayNames | None = None,
         clock: Callable[[], float] = time.time,
         sweep: FlowSweep | None = None,
+        *,
+        service: OpenService,
     ) -> None:
         self.platform = platform
         self.store = store
+        self.service = service
         self.names = names or DisplayNames()
         self.clock = clock
         self.sweep = sweep or FlowSweep()
@@ -165,14 +204,14 @@ class OAuthConnections:
     async def start(self, scope: str, name: str, redirect_uri: str) -> FlowStarted:
         """Begin consent: the URL the popup opens, and the flow's public id."""
         started_at = datetime.now(UTC).isoformat()
-        sess = await self.platform.component.get_authorization_url(
-            provider_id=self.providers[name], redirect_uri=redirect_uri
-        )
+        async with self.service({}) as (oauth, cookies):
+            sess = await oauth.get_authorization_url(provider_id=self.providers[name], redirect_uri=redirect_uri)
         # TODO: a broker that returns a code_verifier puts a secret in this doc; seal it then.
         flow = {
             "scope": scope,
             "provider": name,
             "session": sess.model_dump(exclude_none=True),
+            "cookies": {c.name: c.value for c in cookies.jar},
             "created_at": self.clock(),
         }
         await self.store.put(FLOW_NAMESPACE, APP_SCOPE, _flow_id(sess.state), flow)
@@ -245,9 +284,10 @@ class OAuthConnections:
             raise OAuthFlowRejected("This sign-in is for a provider the app no longer offers.")
         if error := params.get("error"):
             raise OAuthFlowRejected(f"The sign-in was cancelled ({params.get('error_description') or error}).")
-        data = await self.platform.component.exchange_code(
-            provider_id=self.providers[name], sess=OAuthFlowSession(**flow["session"]), params=dict(params)
-        )
+        async with self.service(flow.get("cookies") or {}) as (oauth, _):
+            data = await oauth.exchange_code(
+                provider_id=self.providers[name], sess=OAuthFlowSession(**flow["session"]), params=dict(params)
+            )
         if data.token_data is not None:  # platform OAuth never returns one; never keep it
             logger.warning("OAuth exchange for %s returned a token; it was dropped, not stored", name)
         if not data.authorization_id:

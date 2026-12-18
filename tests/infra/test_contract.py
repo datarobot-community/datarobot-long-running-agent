@@ -10,7 +10,7 @@ import pytest
 from contract import CONTRACT, applies, artifact_type, check, main, problems
 
 REAL = tomllib.loads(CONTRACT.read_text())
-ALL_ON = {"PLUGINS": "mem0,a2a"}
+ALL_ON = {"PLUGINS": "mem0,a2a,oauth"}
 
 
 class FakeDataRobot:
@@ -121,6 +121,7 @@ def test_conditional_entries_are_skipped_when_their_condition_does_not_hold():
     fake = FakeDataRobot(REAL)
     check(REAL, fake, {"LLM_WORKLOAD_ID": "abc"}, "service")
     assert ("GET", "genai/llmgw/catalog/?limit=1") not in fake.calls
+    assert ("GET", "externalOAuth/providers/") not in fake.calls  # no oauth
     assert ("POST", "entitlements/evaluate/") not in fake.calls  # no mem0, a service artifact
     assert not applies({"plugin": "mem0"}, {"PLUGINS": "a2a, guardrails"}, None)
     assert applies({"plugin": "mem0"}, {"PLUGINS": "a2a, mem0"}, None)

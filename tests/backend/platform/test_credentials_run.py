@@ -299,7 +299,7 @@ class OAuthProbePlugin(ProbePlugin):
     def __init__(self, store: MemoryDocStore, component: SequenceOAuth) -> None:
         super().__init__()
         self.resolver: Any = PlatformOAuth(cast(Any, component), {"probe": "prov-probe"}, store)
-        # Only tools PlatformOAuth can serve, or the startup check (IDN-17) refuses the app.
+        # Only tools PlatformOAuth can serve, or the startup check refuses the app.
         self.tools = [t for t in self.tools if t.name == "probe_fetch"]
 
     @hookimpl

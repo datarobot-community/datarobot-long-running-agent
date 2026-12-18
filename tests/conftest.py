@@ -4,6 +4,7 @@ in-memory OpenTelemetry span and metric capture."""
 from __future__ import annotations
 
 import dataclasses
+import gc
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -53,6 +54,7 @@ _OTEL_ENV = (
     "DATAROBOT_USE_CASE_ID",
     "DATAROBOT_DEFAULT_USE_CASE",
     "DATAROBOT_OTEL_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
     "DATAROBOT_OTEL_SPAN_PROCESSOR",
 )
 
@@ -109,6 +111,16 @@ def spans() -> InMemorySpanExporter:
 def metric_reader() -> InMemoryMetricReader:
     METRICS.get_metrics_data()  # drain: the test sees only its own recordings
     return METRICS
+
+
+@pytest.fixture
+def no_gc():
+    """No automatic garbage collection during the test. Heartbeat tests shrink the stale window
+    to tens of milliseconds, and a full collection in a busy test run stops the event loop for
+    hundreds, long enough to read a live record as stale."""
+    gc.disable()
+    yield
+    gc.enable()
 
 
 def fake_settings(plugins: Iterable[object] = (), **values: Any) -> Settings:

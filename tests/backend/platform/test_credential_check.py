@@ -1,4 +1,4 @@
-"""IDN-17: a configured credential that no resolver can ever serve fails at startup, naming
+"""A configured credential that no resolver can ever serve fails at startup, naming
 its owner (tool, A2A agent, MCP forwarded provider, JDBC source) and the credential. The A2A and
 JDBC owners are tested with their plugins."""
 

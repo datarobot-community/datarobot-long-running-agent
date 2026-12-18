@@ -106,23 +106,24 @@ async def test_api_token_required_and_never_echoed(client):
     ).status_code == 404
 
 
+class Flaky(httpx.AsyncBaseTransport):
+    """A 503, then a redirect back to the same URL, then the mock."""
+
+    def __init__(self) -> None:
+        self.inner, self.seen = httpx.ASGITransport(app=mock.app), []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        if len(self.seen) == 1:
+            return httpx.Response(503)
+        if len(self.seen) == 2:
+            return httpx.Response(307, headers={"location": str(request.url)})
+        return await self.inner.handle_async_request(request)
+
+
 async def test_the_platform_component_retries_and_follows_redirects_with_the_api_token():
     from backend.platform.credentials.platform_oauth import oauth_component
     from backend.platform.resilience import RetryTransport
-
-    class Flaky(httpx.AsyncBaseTransport):
-        """A 503, then a redirect back to the same URL, then the mock."""
-
-        def __init__(self) -> None:
-            self.inner, self.seen = httpx.ASGITransport(app=mock.app), []
-
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            self.seen.append(request)
-            if len(self.seen) == 1:
-                return httpx.Response(503)
-            if len(self.seen) == 2:
-                return httpx.Response(307, headers={"location": str(request.url)})
-            return await self.inner.handle_async_request(request)
 
     hook = Flaky()
     oauth = oauth_component(
@@ -132,3 +133,15 @@ async def test_the_platform_component_retries_and_follows_redirects_with_the_api
     await oauth.close()
     assert provider.id == mock.PROVIDER_ID
     assert [r.headers["authorization"] for r in hook.seen] == [f"Bearer {API_TOKEN}"] * 3
+
+
+async def test_each_flows_client_retries_and_follows_redirects_with_the_api_token():
+    from backend.platform.resilience import RetryTransport
+    from plugins.oauth.connections import FlowClient
+
+    hook = Flaky()
+    async with FlowClient(f"{BASE}/api/v2", API_TOKEN, RetryTransport, transport=hook)({}) as (oauth, cookies):
+        sess = await oauth.get_authorization_url(provider_id=mock.PROVIDER_ID, redirect_uri="http://app/cb")
+    assert cookies[mock.SESSION_COOKIE] == sess.state
+    assert [r.headers["authorization"] for r in hook.seen] == [f"Bearer {API_TOKEN}"] * 3
+    assert API_TOKEN not in repr(FlowClient(f"{BASE}/api/v2", API_TOKEN))

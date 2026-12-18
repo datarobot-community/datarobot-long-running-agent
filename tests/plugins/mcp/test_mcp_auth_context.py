@@ -13,7 +13,7 @@ from datarobot.auth.session import AuthCtx
 from backend.platform.identity import Caller
 from plugins.mcp.auth_context import HEADER, AuthContextSigner, claims
 
-SECRET = "test-secret-0123456789abcdef-0123456789"  # >= 32 bytes: no pyjwt key-length warning
+SECRET = "test-secret-0123456789abcdef-0123456789"  # gitleaks:allow; >= 32 bytes: no pyjwt key-length warning
 ALICE = Caller(
     "alice@example.com",
     "user:a",
@@ -86,7 +86,5 @@ def test_drmcputils_handler_reads_it():
     token = AuthContextSigner(SECRET).header(ALICE)[HEADER]
     ctx = auth.AuthContextHeaderHandler(secret_key=SECRET).get_context({HEADER: token})
     assert ctx is not None and (ctx.user.id, ctx.user.email) == ("u-alice", "alice@example.com")
-    assert (
-        auth.AuthContextHeaderHandler(secret_key="wrong-secret-0123456789abcdef-01").get_context({HEADER: token})
-        is None
-    )
+    wrong = "wrong-secret-0123456789abcdef-01"  # gitleaks:allow
+    assert auth.AuthContextHeaderHandler(secret_key=wrong).get_context({HEADER: token}) is None

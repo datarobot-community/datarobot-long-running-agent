@@ -59,10 +59,16 @@ class A2APlugin:
             interrupts = await context.runner.pending_interrupts(caller, thread_id)
             return [i.model_dump(mode="json", by_alias=True, exclude_none=True) for i in interrupts]
 
+        async def running(caller, thread_id: str) -> str | None:
+            record = await context.runner.threads.run_record(caller.scope, thread_id)
+            return str(record["run_id"]) if record and record["status"] == "running" else None
+
         self._handler = RunnerRequestHandler(
             lambda caller, data: context.runner.run(caller, data),
             pending,
             TaskRecords(context.store, ttl=config.task_ttl_days * 86400),
+            lambda caller, thread_id, run_id: context.runner.threads.request_cancel(caller.scope, thread_id, run_id),
+            running,
         )
         card = CardConfig(
             config.name or context.agent_name,
@@ -97,7 +103,7 @@ class A2APlugin:
             config: Config = context.settings.a2a
             specs = agent_specs(config.agents.values())
             settings = RegistrySettings.from_config(
-                config, context.settings.datarobot_endpoint, context.settings.datarobot_api_token
+                config, context.settings.datarobot_endpoint, context.settings.app_token
             )
             registry = self._registry = Registry(settings, check=parse_card)
             cards = fetch_cards(
@@ -128,9 +134,7 @@ class A2APlugin:
             return []
         from .subagent import remote_subagent
 
-        app_token = (
-            None if context.settings.strict_identity else context.settings.datarobot_api_token
-        )  # none: STRICT_IDENTITY
+        app_token = None if context.settings.strict_identity else context.settings.app_token  # none: STRICT_IDENTITY
         return [remote_subagent(r, app_token=app_token) for r in remotes]
 
     @hookimpl
@@ -139,7 +143,7 @@ class A2APlugin:
             return {}
         from .client import agent_specs, credential_specs
 
-        app_token = None if context.settings.strict_identity else context.settings.datarobot_api_token
+        app_token = None if context.settings.strict_identity else context.settings.app_token
         return credential_specs(agent_specs(context.settings.a2a.agents.values()), app_token=bool(app_token))
 
     @hookimpl

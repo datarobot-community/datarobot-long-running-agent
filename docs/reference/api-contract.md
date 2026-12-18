@@ -32,7 +32,8 @@ The DataRobot at https://dr.example/api/v2 lacks parts of the API this template 
 | `[[entitlement]]` | `POST entitlements/evaluate/` | DataRobot doesn't know the flag (it answers 422 naming it), or the flag is off |
 
 An entry can be limited by `plugin` (listed in `PLUGINS`), `unless_env` (that variable is unset)
-or `artifact_type` (`artifact.type` in `.datarobot.yaml`). The mem0 checks run only with mem0 on.
+or `artifact_type` (`artifact.type` in `.datarobot.yaml`). The mem0 checks run only with mem0 on,
+the OAuth providers check only with oauth on.
 The `ENABLE_WORKLOAD_API_AGENT` check runs only for a `type: agent` artifact.
 
 The check doesn't look at response fields, nested request fields or headers. Contract tests that

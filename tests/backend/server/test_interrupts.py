@@ -142,7 +142,7 @@ def test_unanswered_on_policy_without_reject_is_refused():
 
 
 def test_refusal_error_carries_no_reviewer_text():
-    secret = "sk-live-0123456789"
+    secret = "sk-live-0123456789"  # gitleaks:allow
     with pytest.raises(ApprovalAnswerRefused) as excinfo:
         decide(opened(["approve", "edit"]), {"approved": False, "reason": secret})
     assert secret not in str(excinfo.value)
@@ -168,7 +168,7 @@ def test_edit_failing_schema_is_rejected():
 
 
 def test_schema_failure_reason_names_no_values():
-    secret = "sk-live-0123456789"
+    secret = "sk-live-0123456789"  # gitleaks:allow
     decision = decide(opened(schema=SCHEMA), {"approved": True, "args": {"target": secret}})
     assert_rejected(decision)
     assert secret not in decision["message"]

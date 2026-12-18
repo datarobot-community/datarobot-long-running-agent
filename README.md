@@ -9,7 +9,7 @@ OAuth, MCP tools, SQL, A2A, long-term memory and guardrails.
 
 ## Quickstart
 
-You need the [`dr` CLI](https://docs.datarobot.com/en/docs/agentic-ai/cli/index.html) 0.22.0 or
+You need the [`dr` CLI](https://docs.datarobot.com/en/docs/agentic-ai/cli/index.html) 0.26.0 or
 later (it links the workload to its use case); `dr start` checks its `xp` and `opencode` plugins, uv,
 Node.js, npm, Task and Pulumi. Set up and run the agent locally:
 
@@ -81,3 +81,9 @@ Elsewhere: [Evaluations](evaluations/README.md), [infra/](infra/README.md), the
 [DataRobot agentic AI docs](https://docs.datarobot.com/en/docs/agentic-ai/index.html) and the
 [DataRobot agent skills](https://github.com/datarobot-oss/datarobot-agent-skills) for platform
 tasks such as deploying, choosing an LLM and monitoring.
+
+## License
+
+The code in this repository is licensed under [Apache 2.0](LICENSE). Its dependencies keep their own
+licenses: the `datarobot`, `datarobot-moderations` and `tensile` packages are under the DataRobot Tool and
+Utility Agreement. Code copied from other projects is listed in [NOTICE](NOTICE).

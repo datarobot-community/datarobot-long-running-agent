@@ -1,16 +1,16 @@
-"""scripts/dev-build-studio.sh (`task dev`'s Build Studio) against a fake `dr`."""
+"""scripts/dev_build_studio.py (`task dev`'s Build Studio) against a fake `dr`."""
 
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "dev-build-studio.sh"
+SCRIPT = ROOT / "scripts" / "dev_build_studio.py"
 
 # Records its arguments; answers `build-studio --help` like dr 0.19.0+ (FAKE_DR_OLD: like an
 # older dr, which prints its root help and exits 0) and `plugin version xp` with FAKE_XP
@@ -28,7 +28,8 @@ echo "$@" > "$FAKE_DR_ARGS"
 exit "${FAKE_DR_STATUS:-0}"
 """
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+# The script is Python, but the fake `dr` is a POSIX shell script run via its shebang.
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="the fake dr runs via a POSIX shell shebang")
 
 
 @pytest.fixture
@@ -47,7 +48,7 @@ def run(tmp_path):
             "FAKE_DR_ARGS": str(args_file),
             **env,
         }
-        result = subprocess.run(["bash", str(SCRIPT)], env=full, capture_output=True, text=True, timeout=30)
+        result = subprocess.run([sys.executable, str(SCRIPT)], env=full, capture_output=True, text=True, timeout=30)
         args = args_file.read_text().split() if args_file.exists() else None
         return result, args
 

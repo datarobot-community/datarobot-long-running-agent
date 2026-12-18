@@ -77,14 +77,15 @@ def cell(value: Any) -> str | None:
 def _unterminated(query: str) -> str:
     """``query`` without its trailing ``;`` and anything after it (comments, whitespace), so it
     can sit inside a derived table. The caller adds a newline before the closing paren, so a
-    trailing line comment can't swallow it. Uses DuckDB's tokenizer, which skips comments and
-    string contents, so a ``;`` inside either is left alone."""
+    trailing line comment can't swallow it. Uses DuckDB's tokenizer, which keeps a comment or a
+    string as one token, so a ``;`` inside either is left alone. Its offsets count UTF-8 bytes."""
     import duckdb
 
+    raw = query.encode()
     tokens = duckdb.tokenize(query)
-    while tokens and query[tokens[-1][0]] == ";":
-        query = query[: tokens.pop()[0]]
-    return query.rstrip()
+    while tokens and (tokens[-1][1] == duckdb.token_type.comment or raw[tokens[-1][0] : tokens[-1][0] + 1] == b";"):
+        raw = raw[: tokens.pop()[0]]
+    return raw.decode().rstrip()
 
 
 class DuckDbBackend:

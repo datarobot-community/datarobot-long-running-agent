@@ -69,7 +69,7 @@ backend/
   server/        the HTTP app: factory, routes, AG-UI, chat completions, AgentRunner, live runs, user settings, RunContext, interrupts
   platform/      DataRobot integration: the Memory Service stores (checkpoints, documents, threads), identity,
                  credentials/, telemetry, tracing, LLM Gateway transport and retries
-core/            contracts: hook specs, PluginContext, storage interfaces, credential vocabulary, Caller, GraphParts, the XAA token exchange,
+core/            contracts: hook specs, PluginContext, storage interfaces, credential vocabulary, Caller, GraphParts, the XAA token exchange, the workload token,
                  outbound HTTP helpers (proxy routes, retry delays)
 plugins/         one package per plugin, at the repo root
 ```
@@ -220,7 +220,7 @@ Every retry logs a WARNING; those by `RetryTransport` also count in `agent.retri
 | mem0 space lookup and creation, add (within `MEM0_EXTRACT_TIMEOUT`), entitlement and key checks | Transient errors |
 | mem0 search | No: the recall deadline leaves no time |
 | A2A cards and registry at startup | Transient errors, within `A2A_CARD_TIMEOUT`; a missed card is fetched on first use |
-| A2A cards, registry and GetTask polls; MCP listing; XAA metadata and token exchanges; GitHub tool; JDBC reads; platform OAuth | Transient errors |
+| A2A cards, registry and GetTask polls; MCP listing; XAA metadata and token exchanges; GitHub, Drive and Box tools; JDBC reads; platform OAuth | Transient errors |
 | A2A SendMessage and CancelTask, MCP tool calls, JDBC writes | Connect errors only |
 | Guardrails credential check (`account/info`) at startup | Transient errors |
 | Guardrails deployment and guard lookups, custom-metric creation at startup | The datarobot SDK's own retry |
