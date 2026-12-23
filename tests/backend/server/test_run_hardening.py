@@ -294,7 +294,7 @@ async def test_approval_survives_lost_interrupt_write_and_cold_replica(fake, mon
     assert [m["content"] for m in tool_messages] == ["Message sent to ada@example.com."]
 
     session = fake.live("//da-thread/")[0]
-    assert session.metadata["interrupt"] is None
+    assert session.metadata["interrupt_ids"] == []
     await rig.aclose()
 
 

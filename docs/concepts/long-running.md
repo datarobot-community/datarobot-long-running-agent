@@ -59,7 +59,7 @@ The template is one workload serving requests. These need something outside it:
 - **Sandboxed execution.** Tools run in the agent's process. Running untrusted code needs an
   isolated sandbox.
 - **Retention.** Threads, checkpoints and replay records are kept until they are deleted.
-  There is no expiry, retention class or legal hold.
+  There is no expiry or legal hold, and nothing acts on a content record's `retention_class`.
 - **Running a paused run on its old version.** The template detects a version change. Keeping
   the old version running for paused runs is a deployment concern.
 

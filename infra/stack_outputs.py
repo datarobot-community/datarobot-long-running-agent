@@ -1,4 +1,4 @@
-"""Write a Pulumi program's outputs into a .env file, or print a stack's outputs as shell exports.
+"""Write a Pulumi program's outputs into a .env file, or turn a stack's outputs into shell exports.
 
 The dotenv half of `datarobot_pulumi_utils.pulumi.stack_outputs`, kept here so infra needs only
 `pulumi`. Fix a bug in both.
@@ -17,14 +17,11 @@ Secret outputs are left out with a warning: export a credential id instead.
 ``write_dotenv`` replaces an existing ``NAME=`` line in place (``export NAME=...`` keeps its
 ``export``) or appends one. Nothing else in the file changes.
 
-Run as a script, it reads ``pulumi stack output --json`` on stdin and prints ``export NAME='value'``
-lines for a POSIX shell to ``eval``. A secret output stops it. ``task deploy`` uses it in place of ``pulumi stack output
---shell``, which prints PowerShell on Windows.
+``shell_exports`` is the other half, for ``task deploy`` (stack.py).
 """
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
 import sys
@@ -130,7 +127,3 @@ def shell_exports(outputs: Mapping[str, Any]) -> str:
         else:
             print(f"skipped {name}: only string, number and bool outputs are exported", file=sys.stderr)
     return "".join(f"{line}\n" for line in lines)
-
-
-if __name__ == "__main__":
-    sys.stdout.write(shell_exports(json.load(sys.stdin)))

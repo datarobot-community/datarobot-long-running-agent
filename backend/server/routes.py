@@ -18,7 +18,7 @@ from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.runnables import RunnableConfig
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from core.storage import DocStore, RunBusy, ThreadStore
 
@@ -37,15 +37,17 @@ from .user_settings import UserSettings, effective, finalize, normalize_patch
 logger = logging.getLogger(__name__)
 
 KEEPALIVE_SECONDS = 15
+# A title is one document of at most 15,000 characters of JSON, where a character can take 12 (an emoji, escaped).
+MAX_TITLE_CHARS = 1_000
 
 
 class CreateThread(BaseModel):
     thread_id: str
-    title: str | None = None
+    title: str | None = Field(default=None, max_length=MAX_TITLE_CHARS)
 
 
 class RenameThread(BaseModel):
-    title: str
+    title: str = Field(max_length=MAX_TITLE_CHARS)
 
 
 class CancelRun(BaseModel):
@@ -375,7 +377,7 @@ def mount_spa(
 
     @app.get("/api/config", include_in_schema=False)
     async def app_config() -> dict[str, Any]:
-        return {"plugins": plugin_config, "commands": commands_config}
+        return {"name": settings.agent_name, "plugins": plugin_config, "commands": commands_config}
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa(full_path: str, request: Request):
@@ -388,7 +390,7 @@ def mount_spa(
         # The DataRobot edge strips the workload prefix (and reports it as X-Forwarded-Prefix),
         # so tell the browser what it is: a <base> for assets, and a config value for API calls.
         base_path = request.headers.get("x-forwarded-prefix", settings.root_path).rstrip("/")
-        config = {"basePath": base_path, "plugins": plugin_config, "commands": commands_config}
+        config = {"basePath": base_path, **await app_config()}
         # Escape "<" so a config value can't close the script element.
         config_js = json.dumps(config).replace("<", "\\u003c")
         head = f'<head><base href="{html_escape(base_path)}/"><script>window.__APP_CONFIG__={config_js}</script>'

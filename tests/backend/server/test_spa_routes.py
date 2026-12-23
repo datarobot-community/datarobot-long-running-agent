@@ -52,10 +52,14 @@ def test_health_and_spa(client):
 def test_api_config_is_the_pages_config(tmp_path):
     (tmp_path / "index.html").write_text("<html><head></head><body></body></html>")
     plugin = OAuthPlugin()
-    settings = fake_settings([plugin], static_dir=str(tmp_path), oauth={"providers": {"github": {"id": "p"}}})
+    settings = fake_settings(
+        [plugin], static_dir=str(tmp_path), agent_name="Sales", oauth={"providers": {"github": {"id": "p"}}}
+    )
     client = TestClient(create_app(settings, [plugin]))
     match = re.search(r"window.__APP_CONFIG__=(\{.*?\})</script>", client.get("/").text)
     assert match
     page = json.loads(match.group(1))
     assert "oauth" in page["plugins"]
-    assert client.get("/api/config").json() == {"plugins": page["plugins"], "commands": page["commands"]}
+    assert page.pop("basePath") == ""
+    assert page["name"] == "Sales"
+    assert client.get("/api/config").json() == page

@@ -9,13 +9,15 @@ one. Both load `../.env`, so the provider gets `DATAROBOT_ENDPOINT` and `DATAROB
 
 | Task | Stack | Does |
 |---|---|---|
-| `task infra:up:dev` (in `task start`) | `INFRA_DEV_STACK`, default `dev` | `pulumi up`, which writes the use case and memory space ids into `../.env` |
-| `task infra:up:prod` (in `task deploy`) | `INFRA_STACK`, default `prod` | `pulumi up`, which writes `PLUGINS` into `../.deploy.env`. `task deploy` then reads the outputs with `pulumi stack output` |
-| `task infra:down:prod` | `INFRA_STACK`, default `prod` | `pulumi destroy`: the use case and memory spaces, with their data |
-| `task infra:down:dev` | `INFRA_DEV_STACK`, default `dev` | the same, for the dev stack |
+| `task infra:up:dev` (in `task start`) | `<agent name>-dev` | `pulumi up`, which writes the use case and memory space ids into `../.env` |
+| `task infra:up:prod` (in `task deploy`) | `<agent name>-prod` | `pulumi up`, which writes `PLUGINS` into `../.deploy.env`. `task deploy` then reads the outputs with `pulumi stack output` |
+| `task infra:down:prod` | `<agent name>-prod` | `pulumi destroy`: the use case and memory spaces, with their data |
+| `task infra:down:dev` | `<agent name>-dev` | the same, for the dev stack |
 | `task infra:up`, `task infra:down` | both | the `-dev` task, then the `-prod` one |
 
-Each creates its stack if it is missing and runs without asking. They need Pulumi logged in
+[`stack.py`](stack.py) names the stacks ([One stack per environment](../docs/concepts/resources.md#one-stack-per-environment)).
+`infra:up` creates a missing stack, except the prod stack of a deployed agent. `infra:down` removes the stack with its
+`Pulumi.<stack>.yaml`. Both run without asking. They need Pulumi logged in
 (`pulumi login`, or `pulumi login --local`); `PULUMI_CONFIG_PASSPHRASE` in `../.env` is the
 passphrase of a local backend's stacks, and may be empty.
 
@@ -44,7 +46,7 @@ pulumi config set mem0LlmModel ...         # optional: the mem0 space's extracti
 `__main__.py` collects these in `outputs` and exports them. For the dev stack it writes the ids to
 `../.env` once `pulumi up` resolves them, with `write_dotenv` from `stack_outputs.py` (tests:
 `task test:infra`). For the deployed stack, `task deploy` reads every output with
-`pulumi stack output --json` (turned into shell exports by `stack_outputs.py`) and runs `dr workload up` with them in its environment; the manifest
+`pulumi stack output --json` (turned into shell exports by `stack.py`) and runs `dr workload up` with them in its environment; the manifest
 reads each one as `$NAME`. No deploy writes an id to `../.datarobot.yaml`; it writes only the agent card routes ([public_card.py](public_card.py)).
 
 - Names must look like env vars (`^[A-Z][A-Z0-9_]*$`), or the update fails.

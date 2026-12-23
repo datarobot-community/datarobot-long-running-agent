@@ -103,15 +103,24 @@ so a custom graph uses as much of it as it wants ([The graph](../guides/customiz
 The app keeps everything in one memory space, `MEMORY_SPACE_ID`, which Pulumi creates
 ([Resources](resources.md)).
 
-| Entity | One per | Holds |
-|---|---|---|
-| `ThreadSession` (session) | user scope × AG-UI thread | Title, message order, pending interrupts, the latest [run record](runs.md) |
-| `ThreadMessage` (`message` event) | AG-UI message | The full message JSON (body) and a readable preview (content) |
-| `CheckpointLog` (session) | LangGraph thread | The agent's durable state, as an append-only log |
-| `CheckpointRecord` (`status` events) | Checkpoint, channel blob or pending write | LangGraph's serialized record, split to fit the 100k content limit |
-| `RunLog` (session) | Run | The run's [event log](live-runs.md#event-log). Only a thread's latest run has one |
-| `RunEvent` (`status` events) | AG-UI event | The event's JSON, split to fit the 100k content limit |
-| `AppDoc` (session) | Namespace × scope × doc id | One `DocStore` JSON document (at most 15,000 characters; session metadata is capped at 16 KiB) |
+Each record is content (prompts, answers, tool calls and results, interrupts, titles) or metadata.
+
+| Entity | One per | Holds | Kind |
+|---|---|---|---|
+| `ThreadSession` (session) | user scope × AG-UI thread | Message order, pending interrupt ids, the latest [run record](runs.md) | Metadata |
+| `ThreadMessage` (`message` event) | AG-UI message, and pause | The full message JSON or the pause's interrupts (body) and a readable preview (content) | Content |
+| `CheckpointLog` (session) | LangGraph thread | The agent's durable state, as an append-only log | Metadata |
+| `CheckpointRecord` (`status` events) | Checkpoint, channel blob or pending write | LangGraph's serialized record, split to fit the 100k content limit | Content |
+| `RunLog` (session) | Run | The run's [event log](live-runs.md#event-log). Only a thread's latest run has one | Metadata |
+| `RunEvent` (`status` events) | AG-UI event | The event's JSON, split to fit the 100k content limit | Content |
+| `AppDoc` (session) | Namespace × scope × doc id | One `DocStore` JSON document | Content in `title`, `tool_io` and the A2A `task:<id>` documents, metadata in the others |
+
+- Content records carry `thread_id`, `run_id`, `owner`, `retention_class` (`content`) and their creation time.
+- Every record carries `layout_version`, now 1. One with 0, or none, was written by an earlier version and may
+  hold content in its metadata.
+- Size limits: content, 100,000 characters of event text and 65,536 bytes of JSON for the event's other fields;
+  metadata, 16 KiB of JSON; a document of either kind, 15,000 characters.
+- A title document is named by its session's id. Only a rename replaces it. One that outlives its thread never shows.
 
 `MemoryDocStore` (`backend/platform/doc_store.py`), the Memory Service `DocStore`, stores app and plugin data such as user settings and
 OAuth connections. It holds JSON documents per user scope or app-wide, with get, put,
@@ -166,8 +175,8 @@ Checkpoints, approvals and subagents have their own pages: [Checkpoints](checkpo
 ### Chat history
 
 After each run, the final `MESSAGES_SNAPSHOT` (the conversation as the browser sees it) is diffed
-into `ThreadMessage` events before `RUN_FINISHED` reaches the client. Listing threads is one range
-query per user, and reopening a thread needs no checkpoint replay. The checkpoint is the source of
+into `ThreadMessage` events before `RUN_FINISHED` reaches the client. Listing threads is two range
+queries per user, and reopening a thread needs no checkpoint replay. The checkpoint is the source of
 truth, so a failed history write is logged and repaired by the next run.
 
 Tool results stream before LangGraph gives the `ToolMessage` an id, so after a resumed run

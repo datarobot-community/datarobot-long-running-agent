@@ -14,14 +14,14 @@ task dev                # backend on :8765 with reload, the Vite dev server on :
 
 `dr start` checks the tools in `.datarobot/cli/versions.yaml`, then runs `task start`, which runs
 `dr dotenv setup --if-needed`, `dr dotenv update` (a fresh token from your `dr` login, so an
-expired one in `.env` is replaced), `task check:contract` (the target DataRobot has the APIs and
+expired one in `.env` is replaced), `infra/stack.py start` (names a new agent), `task check:contract` (the target DataRobot has the APIs and
 flags the template needs: [API contract](../reference/api-contract.md)), `task install` and
 `task infra:up:dev`, which has Pulumi
 create the dev use case and memory space and writes their ids to `.env`
 ([Resources](../concepts/resources.md)). `dr dotenv setup` asks the questions in
-`.datarobot/cli/*.yml` (LLM model, Mem0, OAuth apps, the Pulumi passphrase) and takes
+`.datarobot/cli/*.yml` (agent name, LLM model, Mem0, OAuth apps, the Pulumi passphrase) and takes
 `DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN` from your `dr auth login`. `task start` opens it on
-every run. For a scripted setup, run `dr dotenv setup --yes` first: it takes the defaults.
+every run. For a scripted setup, export `AGENT_NAME` and run `dr dotenv setup --yes` first: it takes the defaults.
 
 `task dev` and `task e2e` load `.env`. The backend doesn't read `.env` itself, so to run the
 commands below by hand, export it first:

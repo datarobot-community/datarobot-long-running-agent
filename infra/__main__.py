@@ -138,7 +138,7 @@ for name, value in outputs.items():
 
 # INFRA_OUTPUTS, set by `task infra:apply`, picks the file: the dev stack's ids go to ../.env for
 # local runs. The deployed stack writes only ../.deploy.env; `task deploy` reads its outputs with
-# `pulumi stack output`. Unset (a `pulumi up` by hand) writes nothing.
+# stack.py. Unset (a `pulumi up` by hand) writes nothing.
 match os.environ.get("INFRA_OUTPUTS"):
     case "dotenv":
         # Only the ids: SESSION_SECRET_KEY_CREDENTIAL is for the workload.

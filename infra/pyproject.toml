@@ -4,8 +4,8 @@ version = "0.1.0"
 description = "Optional Pulumi extras for the agent app workload"
 requires-python = ">=3.11"
 dependencies = [
-    "pulumi>=3.278.0,<4",
-    "pulumi-datarobot==0.14.6",
+    "pulumi>=3.280.0,<4",
+    "pulumi-datarobot==0.14.7",
 ]
 
 [tool.uv]

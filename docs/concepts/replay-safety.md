@@ -77,22 +77,25 @@ Where a remote can, carry it like this:
 ## What happens on replay
 
 For a recorded call, replay safety writes an **intent** before the tool runs (tool, key, a hash of
-the arguments) and an **outcome** after it (`ok`, `error` or `paused`, plus the result if it is
-under 8,000 characters). On a replay it reads them:
+the arguments) and an **outcome** after it (`ok`, `error` or `paused`), copied onto the intent. A text
+result of up to 8,000 characters that fits one document (15,000 characters of JSON) is stored just before
+the outcome. The arguments are never stored here. On a replay it reads them:
 
 | Found | Path 1 (same call re-run) | Path 2 (new message) |
 |---|---|---|
 | No intent | Never started: record and run | deepagents' "did not complete" text stands |
 | Intent with other arguments | Idempotency conflict: not run, the model gets an error | n/a |
 | Outcome with a result | The recorded result is returned, the tool isn't run | The model reads the recorded result |
-| Outcome `paused` (the tool paused itself) | Runs again | deepagents' text stands |
-| Outcome `ok` or `error` without a result (too long or not text), unsafe tool | Not run again: the model is told it finished but its result wasn't kept | The model reads "finished, result not kept", with the key |
+| Outcome `paused` (the tool paused itself) | Runs again, with the outcome set to `resumed` first | deepagents' text stands |
+| Outcome `resumed` (stopped, or raised, in a run that followed the user's answer), unsafe tool | Not run again: the model is told to ask the user. A card can't ask here, because LangGraph would answer it with the earlier answer | The model reads "started, outcome unknown, not safe to repeat: ask the user", with the key |
+| Outcome `ok` or `error` without a result (too long, not text or missing), unsafe tool | Not run again: the model is told it finished but its result wasn't kept | The model reads "finished, result not kept", with the key |
 | Intent, no outcome (or the tool raised), unsafe tool | Asks the user on the tool-approval card: approve runs it with the same key, reject skips it | The model reads "started, outcome unknown, not safe to repeat: ask the user", with the key |
 
 On path 2 only the model request changes. The saved history keeps deepagents' text.
 
-If the intent can't be written, or on a replay the record can't be read, an unsafe tool isn't
-run (the model is told to say so), because a later replay couldn't be detected. If the outcome can't be written, it is only logged.
+If the intent can't be written, or on a replay the record can't be read or `resumed` can't be written,
+an unsafe tool isn't run (the model is told to say so), because a later replay couldn't be detected. If the
+outcome can't be written, it is only logged.
 
 ## Retries
 
@@ -111,16 +114,17 @@ Memory Service calls per tool call, measured in `tests/backend/server/test_repla
 
 | Recorded call (unsafe tool) | Other call | Replay of a recorded call |
 |---|---|---|
-| 2 | 0 | 1–2 reads, plus the writes if it runs |
+| 5 | 0 | 1–3 reads, plus the writes if it runs |
 
-The two writes are sequential and on the tool's path, so each recorded call adds about two
-Memory Service round trips. Path 2 adds 1–2 reads per unfinished call, once per process.
+The calls are sequential and on the tool's path, so each recorded call adds about five
+Memory Service round trips, and resuming one that paused itself eleven. Path 2 adds 1–3 reads per
+unfinished call, once per process.
 
 ## Storage
 
-Records are `DocStore` documents in the `replay` namespace, in the caller's scope, with the key
-as doc id (`<key>` and `<key>:out`). Nothing deletes them: the Memory Service has no expiry, so
-they grow by two documents per recorded call. To purge, delete the `replay` namespace's
+Records are `DocStore` documents in the caller's scope, with the key as doc id: `<key>` and `<key>:out` in the
+`replay` namespace, and `<key>` in `tool_io` for the result. The Memory Service has no expiry, so
+they grow by up to three documents per recorded call. To purge, delete both namespaces'
 documents per scope. Keeping them only as long as a run could be resumed is a platform concern.
 
 ## Not covered

@@ -18,7 +18,7 @@ Memory Service calls per operation:
 ==========================  =====================================================
 ``get``                     1 (list by dedup key)
 ``put``, new doc            1 (POST)
-``put``, existing doc       3 (POST answered 409, GET of the existing doc, PATCH)
+``put``, existing doc       3 (POST answered 409, GET of the existing doc, PATCH); 2 with ``replace=False``
 ``patch``, existing doc     2 (get + PATCH)
 ``patch``, missing doc      2 (get + POST); 2 more (GET, PATCH) if another writer
                             created it in between and the change is merged into theirs;
@@ -41,6 +41,7 @@ Rules:
 * ``namespace`` and ``doc_id`` are stored in plain text in the session metadata; ``scope``
   is stored only as a hash, so an app-scope doc that belongs to a user must carry the user
   scope inside its data.
+* A document that holds what a user or a tool wrote is made with ``core.storage.content``.
 * Documents are small: the service caps session metadata at 16 KiB, so a document whose JSON
   is over ``MAX_DOC_CHARS`` (15,000, non-ASCII escaped) raises ``DocTooLarge``. Documents are
   never split; keep large values (files, transcripts) elsewhere and store a reference.
@@ -92,6 +93,7 @@ class AppDoc(DRSession):
     updated_at: str = ""
     consumed: bool = False  # set by take(), so only one caller wins
     nonce: str = ""  # see memory.create_or_adopt
+    layout_version: int = 0
 
 
 def bucket_key(namespace: str, scope: str) -> str:
@@ -182,14 +184,16 @@ class MemoryDocStore:
         doc = await self._find(namespace, scope, doc_id)
         return None if doc is None else doc.data
 
-    async def put(self, namespace: str, scope: str, doc_id: str, data: dict[str, Any]) -> dict[str, Any]:
-        """Create the document, or replace it whole if it exists."""
+    async def put(
+        self, namespace: str, scope: str, doc_id: str, data: dict[str, Any], *, replace: bool = True
+    ) -> dict[str, Any]:
+        """Create the document, or replace it whole if it exists; ``replace=False`` keeps that one."""
         _check_part("namespace", namespace)
         _check_part("scope", scope)
         _check_part("doc_id", doc_id)
         data = encode(data)
         doc, created = await self._create(namespace, scope, doc_id, data)
-        if not created:
+        if not created and replace:
             fields = {"data": data, "updated_at": _now(), "consumed": False}
             doc = await cas_patch(doc, lambda: self._refetch(namespace, scope, doc_id), fields)
         return doc.data

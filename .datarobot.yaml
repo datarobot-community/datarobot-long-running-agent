@@ -1,4 +1,4 @@
-# Rename `my-agent` (workload and artifact) before your first deploy. `$NAME` values are filled
+# `dr start` writes your agent's name in place of `my-agent` (workload and artifact). `$NAME` values are filled
 # from the environment by `dr workload up`: `task deploy` sets the Pulumi stack's outputs
 # (DATAROBOT_USE_CASE_ID, MEMORY_SPACE_ID, ...) and loads .env, so no id is written here
 # (docs/concepts/resources.md). The first `dr workload up` writes `workloadId` to this file:
@@ -55,6 +55,10 @@ artifact:
               - source: string
                 name: SESSION_SECRET_KEY
                 value: ${SESSION_SECRET_KEY_CREDENTIAL:-}
+              # The agent's name, for the UI: `task deploy` sets it to `name` above.
+              - source: string
+                name: AGENT_NAME
+                value: ${AGENT_NAME:-}
               # From .env, so the workload runs what local runs use.
               - source: string
                 name: LLM_MODEL

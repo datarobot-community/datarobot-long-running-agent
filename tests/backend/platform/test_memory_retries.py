@@ -249,7 +249,7 @@ async def test_retried_thread_delete_still_deletes_the_checkpoint_log(fake):
     assert await store.delete("user:a", "t1") is True
     fake.fault("DELETE", "sessions/{id}/", after_apply=True)
     await saver.adelete_thread("t1")
-    assert fake.calls["DELETE /api/v2/memory/{id}/sessions/{id}/"] == 4
+    assert fake.calls["DELETE /api/v2/memory/{id}/sessions/{id}/"] == 5  # each of the two twice, and the title
     assert fake.live("//da-thread/") == [] and fake.live("//da-ckpt/") == []
     assert "t1" not in saver._logs
     await memory.aclose()

@@ -33,7 +33,7 @@ entity, `datarobot.use_case.id`.
 In dev, the use case is the dev Pulumi stack's ([Resources](../concepts/resources.md)):
 `task start` creates it and writes its id to `.env` as `DATAROBOT_USE_CASE_ID`, the only one the
 backend reads. With `DATAROBOT_DEFAULT_USE_CASE` set, the stack reuses that use case (a bad id
-fails the update); otherwise it creates `Long-running agent [dev]`. To switch use cases, change
+fails the update); otherwise it creates `Long-running agent [<dev stack>]`. To switch use cases, change
 `DATAROBOT_DEFAULT_USE_CASE` and run `task infra:up:dev` again.
 
 The deployed stack has a use case too, and the workload is linked to it. A deployed run's OTEL

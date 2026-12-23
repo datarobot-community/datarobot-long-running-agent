@@ -12,13 +12,16 @@ when declared ``True``, retries.
   every injected argument from the call, middleware's included, so only the runtime carries it.
 - **Intent and outcome** (``awrap_tool_call``). For a recorded call, an intent document
   (``replay`` namespace, the caller's scope, doc id = the key) is written before the tool
-  runs, and an outcome document (``<key>:out``) after it, with the result when it is short.
-  A call the model has just made in this process skips the read (1 POST for the intent, 1
-  for the outcome). Any other call (a resume, a retry, a cold replica) reads first:
+  runs, and an outcome document (``<key>:out``) after it, copied onto the intent. The
+  result, when it is short text, is stored just before the outcome (``tool_io`` namespace, same key).
+  A call the model has just made in this process skips the read.
+  Any other call (a resume, a retry, a cold replica) reads first:
   - no intent: it never started, so record and run;
   - an intent with other arguments: an idempotency conflict, not run;
   - an outcome with a result: return the recorded result, not run again;
-  - an outcome ``paused`` (the tool paused itself, e.g. for a credential): run again;
+  - an outcome ``paused`` (the tool paused itself, e.g. for a credential): run again, as ``resumed``;
+  - an outcome ``resumed`` (stopped or failed in a run that followed an answer): not run, the model
+    asks the user (see ``_resume``);
   - otherwise (started, outcome unknown): ask before running an unsafe tool, with the same
     ``action_requests`` shape as HITL so the approval card shows it; run a safe one again.
 - **Dangling calls** (``awrap_model_call``). After a crash and a new user message, deepagents
@@ -53,11 +56,14 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
 from core.credentials import CredentialUnavailable
+from core.storage import content
 
 logger = logging.getLogger(__name__)
 
 NAMESPACE = "replay"
+CONTENT_NAMESPACE = "tool_io"
 KEY_ARG = "idempotency_key"
+RESUMED = "resumed"  # the outcome of a call that runs after the user's answer, until it ends (see ``_resume``)
 MAX_RESULT_CHARS = 8000
 CACHE_SIZE = 4096
 RETRIES = 2
@@ -153,14 +159,14 @@ class ReplaySafetyMiddleware(AgentMiddleware):
             return await handler(request)
 
         scope, unsafe = who[0], declared(tool) is False
-        digest = args_hash(call.get("args") or {})
+        record = {"tool": name, "args": args_hash(call.get("args") or {}), "unsafe": unsafe, "status": "intent"}
         if self._fresh.pop(key, None) is None:
-            early = await self._replay(request, key, scope, digest, unsafe, name)
+            early = await self._replay(request, key, scope, record, unsafe, name)
             if early is not None:
                 return early
         else:
             try:
-                await self.store.put(NAMESPACE, scope, key, {"tool": name, "args": digest, "unsafe": unsafe})
+                await self.store.put(NAMESPACE, scope, key, record)
             except Exception:
                 logger.exception("Replay safety: couldn't record the intent for %s", name)
                 if unsafe:
@@ -169,15 +175,14 @@ class ReplaySafetyMiddleware(AgentMiddleware):
                         f"`{name}` was not run: its intent couldn't be recorded, so a replay "
                         "couldn't be detected. Tell the user; they can try again shortly.",
                     )
-        return await self._run(request, handler, key, scope, name)
+        return await self._run(request, handler, key, scope, name, record["status"] == RESUMED)
 
-    async def _replay(self, request: Any, key: str, scope: str, digest: str, unsafe: bool, name: str) -> Any:
+    async def _replay(self, request: Any, key: str, scope: str, record: dict[str, Any], unsafe: bool, name: str) -> Any:
         """``None`` to run the call (after recording an intent if there was none), else the
         ``ToolMessage`` to return instead."""
         call = request.tool_call
         try:
-            intent = await self.store.get(NAMESPACE, scope, key)
-            outcome = await self.store.get(NAMESPACE, scope, f"{key}:out") if intent is not None else None
+            intent, outcome = await self._read(scope, key)
         except Exception:
             logger.exception("Replay safety: couldn't read the record for %s", name)
             if unsafe:
@@ -189,7 +194,7 @@ class ReplaySafetyMiddleware(AgentMiddleware):
             intent, outcome = None, None
         if intent is None:
             try:
-                await self.store.put(NAMESPACE, scope, key, {"tool": name, "args": digest, "unsafe": unsafe})
+                await self.store.put(NAMESPACE, scope, key, record)
             except Exception:
                 logger.exception("Replay safety: couldn't record the intent for %s", name)
                 if unsafe:
@@ -199,7 +204,7 @@ class ReplaySafetyMiddleware(AgentMiddleware):
                         "they can try again shortly.",
                     )
             return None
-        if intent.get("args") != digest:
+        if intent.get("args") != record["args"]:
             return _message(
                 call,
                 f"Idempotency conflict: `{name}` was already called with key {key} and different "
@@ -212,8 +217,16 @@ class ReplaySafetyMiddleware(AgentMiddleware):
                 tool_call_id=call["id"],
                 status="error" if outcome.get("status") == "error" else "success",
             )
-        if (outcome is not None and outcome.get("status") == "paused") or not unsafe:
+        if outcome is not None and outcome.get("status") == "paused":
+            return await self._resume(call, record, key, scope, name)
+        if not unsafe:
             return None
+        if outcome is not None and outcome.get("status") == RESUMED:
+            return _message(
+                call,
+                f"`{name}` was not run again: it may already have run before the agent stopped (idempotency key {key}). "
+                "Ask the user before calling it again.",
+            )
         if outcome is not None and "error" not in outcome:  # it finished; only its result wasn't kept
             return _message(
                 call,
@@ -237,7 +250,7 @@ class ReplaySafetyMiddleware(AgentMiddleware):
         decisions = decision.get("decisions") if isinstance(decision, dict) else None
         first = decisions[0] if isinstance(decisions, list) and decisions and isinstance(decisions[0], dict) else {}
         if first.get("type") == "approve":
-            return None
+            return await self._resume(call, record, key, scope, name)
         why = f" ({first['message']})" if first.get("message") else ""
         return _message(
             call,
@@ -245,8 +258,23 @@ class ReplaySafetyMiddleware(AgentMiddleware):
             f"have happened (idempotency key {key}); don't repeat it without asking the user.",
         )
 
+    async def _resume(self, call: dict[str, Any], record: dict[str, Any], key: str, scope: str, name: str) -> Any:
+        """Mark the call as run after an answer, before it runs. LangGraph gives a stored answer to the next
+        ``interrupt`` of a replay, so a replay of such a call can't ask, and doesn't run it."""
+        try:
+            await self.store.put(NAMESPACE, scope, f"{key}:out", {"status": RESUMED})
+        except Exception:
+            logger.exception("Replay safety: couldn't record that %s runs again", name)
+            return _message(
+                call,
+                f"`{name}` was not run: that it runs again couldn't be recorded, so a replay couldn't be detected. "
+                "Tell the user; they can try again shortly.",
+            )
+        record["status"] = RESUMED
+        return None
+
     async def _run(
-        self, request: Any, handler: Callable[[Any], Awaitable[Any]], key: str, scope: str, name: str
+        self, request: Any, handler: Callable[[Any], Awaitable[Any]], key: str, scope: str, name: str, resumed: bool
     ) -> Any:
         try:
             result = await handler(request)
@@ -254,19 +282,56 @@ class ReplaySafetyMiddleware(AgentMiddleware):
             await self._outcome(scope, key, name, {"status": "paused"})
             raise
         except Exception as exc:
-            await self._outcome(scope, key, name, {"status": "error", "error": type(exc).__name__})
+            await self._outcome(
+                scope, key, name, {"status": RESUMED if resumed else "error", "error": type(exc).__name__}
+            )
             raise
-        outcome: dict[str, Any] = {"status": "error" if getattr(result, "status", None) == "error" else "ok"}
-        if (text := _text(result)) is not None:
-            outcome["result"] = text
-        await self._outcome(scope, key, name, outcome)
+        status = "error" if getattr(result, "status", None) == "error" else "ok"
+        kept = await self._keep(request, key, scope, name, _text(result))
+        await self._outcome(scope, key, name, {"status": status, "kept": kept})
         return result
+
+    # TODO(ALIFE-3556): write the result, the outcome and the intent's status in one transaction, and drop ``kept``.
+    async def _keep(self, request: Any, key: str, scope: str, name: str, result: str | None) -> bool:
+        """Store the call's result. True when it is stored."""
+        if result is None:
+            return False
+        context = request.runtime.context
+        doc = content(context.thread_id, getattr(context, "run_id", ""), scope, result=result)
+        try:
+            await self.store.put(CONTENT_NAMESPACE, scope, key, doc)
+        except ValueError:
+            logger.warning("Replay safety: the result of %s doesn't fit a document, not kept", name)
+            return False
+        except Exception:
+            logger.exception("Replay safety: couldn't keep the result of %s", name)
+            return False
+        return True
+
+    async def _read(self, scope: str, key: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """The call's intent and outcome. The outcome has a ``result`` when it says one was kept (an earlier
+        attempt may have left another) and that can be read, or when an earlier version stored it there."""
+        intent = await self.store.get(NAMESPACE, scope, key)
+        outcome = await self.store.get(NAMESPACE, scope, f"{key}:out") if intent is not None else None
+        if outcome and outcome.get("kept"):
+            try:
+                if kept := await self.store.get(CONTENT_NAMESPACE, scope, key):
+                    outcome = {**outcome, "result": kept["result"]}
+            except Exception:
+                logger.exception("Replay safety: couldn't read a finished call's result (key %s)", key)
+        return intent, outcome
 
     async def _outcome(self, scope: str, key: str, name: str, data: dict[str, Any]) -> None:
         try:
             await self.store.put(NAMESPACE, scope, f"{key}:out", data)
         except Exception:
             logger.exception("Replay safety: couldn't record the outcome for %s", name)
+            return
+        try:
+            # The intent's record holds the status too, a replay decides by ``<key>:out``. None clears an old value.
+            await self.store.patch(NAMESPACE, scope, key, {"error": None, "kept": None, **data})
+        except Exception:
+            logger.exception("Replay safety: couldn't copy the stored outcome of %s onto its intent", name)
 
     # ── model calls ──
     @override
@@ -309,8 +374,7 @@ class ReplaySafetyMiddleware(AgentMiddleware):
 
     async def _dangling_text(self, scope: str, key: str, name: str) -> str | None:
         try:
-            intent = await self.store.get(NAMESPACE, scope, key)
-            outcome = await self.store.get(NAMESPACE, scope, f"{key}:out") if intent is not None else None
+            intent, outcome = await self._read(scope, key)
         except Exception:
             logger.exception("Replay safety: couldn't read the record for %s", name)
             return None
@@ -318,7 +382,7 @@ class ReplaySafetyMiddleware(AgentMiddleware):
             return None  # never started, or paused before its effect: deepagents' text is right
         if outcome is not None and "result" in outcome:
             return f"(Recorded result of the interrupted call.) {outcome['result']}"
-        if outcome is not None and "error" not in outcome:
+        if outcome is not None and "error" not in outcome and outcome.get("status") != RESUMED:
             return (
                 f"Tool call {name} finished ({outcome.get('status')}) before the agent stopped, but its result "
                 f"wasn't kept (idempotency key {key})."

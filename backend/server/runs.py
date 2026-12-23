@@ -20,7 +20,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import TypeAdapter
 
 from core.hooks import EventFilter
-from core.storage import CheckpointStore, RunBusy, RunRecord, ThreadStore, VersionMismatch
+from core.storage import CheckpointStore, RunBusy, RunRecord, ThreadStore, VersionMismatch, stamp
 
 from ..platform import telemetry, tracing
 from ..platform import threads as thread_store
@@ -85,8 +85,8 @@ class AgentRunner:
         self.event_filters = list(event_filters)
         self.live = LiveRuns(self.run)
 
-    def context(self, caller: Caller, thread_id: str) -> RunContext:
-        return RunContext(caller=caller, thread_id=thread_id, credentials=RunCredentials(self.credentials))
+    def context(self, caller: Caller, thread_id: str, run_id: str = "") -> RunContext:
+        return RunContext(caller, thread_id, RunCredentials(self.credentials), run_id)
 
     async def run(self, caller: Caller, input_data: RunAgentInput) -> AsyncGenerator[BaseEvent]:
         """Run (or resume) the agent and yield its AG-UI events.
@@ -118,10 +118,10 @@ class AgentRunner:
             completion = []
             if prompt := last_user_text(input_data):
                 span.set_attribute(tracing.PROMPT, prompt)
-        agent = self.adapter.for_run(self.context(caller, public_id), callbacks=[genai])
+        agent = self.adapter.for_run(self.context(caller, public_id, input_data.run_id), callbacks=[genai])
         events = self._run(caller, agent, input_data, run_input, graph_id, span)
         try:
-            with run_scope():
+            with run_scope(stamp(public_id, input_data.run_id, caller.scope)):
                 async for event in tracing.bind(span, events):
                     if event.type == EventType.TEXT_MESSAGE_CONTENT:
                         if not first_token:

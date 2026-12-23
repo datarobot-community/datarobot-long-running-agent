@@ -1,6 +1,31 @@
-# LangGraph deep agent on DataRobot
+<p align="center">
+  <a href="https://github.com/datarobot-community/datarobot-long-running-agent">
+    <img src="https://af.datarobot.com/img/datarobot_logo.avif" width="600px" alt="DataRobot Logo"/>
+  </a>
+</p>
+<h1 align="center">DataRobot Long Running Agent</h1>
 
-A template for building your own agent on DataRobot. It runs a
+<p align="center">
+  <a href="https://datarobot.com">Homepage</a>
+  ·
+  <a href="docs/">Documentation</a>
+  ·
+  <a href="https://docs.datarobot.com/en/docs/get-started/troubleshooting/general-help.html">Support</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/datarobot-community/datarobot-long-running-agent/tags">
+    <img src="https://img.shields.io/github/v/tag/datarobot-community/datarobot-long-running-agent?label=version" alt="Latest Release">
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/datarobot-community/datarobot-long-running-agent" alt="License">
+  </a>
+  <a href="https://join.slack.com/t/datarobot-community/shared_invite/zt-3uzfp8k50-SUdMqeux25ok9_5wr4okrg">
+    <img src="https://img.shields.io/badge/%23applications-a?label=Slack&labelColor=30373D&color=81FBA6" alt="Slack #applications">
+  </a>
+</p>
+
+An application template for building long-running agents on DataRobot. It runs a
 [LangGraph deep agent](https://github.com/langchain-ai/deepagents) behind a FastAPI backend, with
 an [assistant-ui](https://www.assistant-ui.com/) chat frontend, deployed as one DataRobot
 workload. Chat history and checkpoints are stored in the DataRobot Memory Service, so a run that
@@ -19,11 +44,11 @@ dr start                # checks prerequisites, asks the questions, writes .env,
 task dev                # backend on :8765, frontend dev server on :5173, Build Studio on :8090
 ```
 
-To deploy, rename `my-agent` in `.datarobot.yaml`, then:
+To deploy:
 
 ```bash
-task deploy:plan        # what would change
 task deploy             # pulumi up (use case, memory space), then dr workload up
+task deploy:plan        # after the first deploy: what the next one would change
 ```
 
 See [Development](docs/guides/development.md) and [Deployment](docs/guides/deployment.md).

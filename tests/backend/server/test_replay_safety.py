@@ -8,6 +8,7 @@ sends a new user message, which deepagents answers with "did not complete"."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,19 +18,23 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 
 from backend.extensions import Extensions
-from backend.platform.doc_store import MemoryDocStore
+from backend.platform.doc_store import MemoryDocStore, doc_key
 from backend.platform.identity import Caller
 from backend.server.context import RunContext
 from backend.server.replay_safety import (
+    CONTENT_NAMESPACE,
+    MAX_RESULT_CHARS,
     NAMESPACE,
     RETRIES,
     ReplaySafetyMiddleware,
     args_hash,
     idempotency_key,
 )
+from core.credentials import CredentialUnavailable
+from core.storage import stamp
 from tests.backend.test_loader import ScriptedModel
 from tests.conftest import fake_settings
 
@@ -48,6 +53,7 @@ class Effects:
         self.done: list[tuple[str, str | None]] = []
         self.kill_next = False
         self.fail: list[Exception] = []  # raised by the next calls, one each
+        self.result: str | None = None  # instead of "<name> done"
 
     def hit(self, name: str, key: str | None) -> str:
         self.done.append((name, key))
@@ -56,7 +62,7 @@ class Effects:
         if self.kill_next:
             self.kill_next = False
             raise Killed()
-        return f"{name} done"
+        return self.result or f"{name} done"
 
 
 def make_tools(effects: Effects) -> list:
@@ -95,7 +101,7 @@ def agent(model: ScriptedModel, effects: Effects, middleware: list, checkpointer
 
 
 def context() -> RunContext:
-    return RunContext(caller=CALLER, thread_id="t")
+    return RunContext(caller=CALLER, thread_id="t", run_id="r1")
 
 
 def key(call_id: str, name: str) -> str:
@@ -105,6 +111,30 @@ def key(call_id: str, name: str) -> str:
 @pytest.fixture
 def store(memory) -> MemoryDocStore:
     return MemoryDocStore(memory)
+
+
+INTENT = {"tool": "send_email", "args": args_hash({"to": "a"}), "unsafe": True}
+
+
+async def finished(store: MemoryDocStore, *, earlier_version: bool) -> None:
+    """What a call that returned "sent #42" leaves. An earlier version kept the result in the outcome."""
+    k = key("c1", "send_email")
+    if earlier_version:
+        await store.put(NAMESPACE, CALLER.scope, f"{k}:out", {"status": "ok", "result": "sent #42"})
+    else:
+        await store.put(CONTENT_NAMESPACE, CALLER.scope, k, {"result": "sent #42"})
+        await store.put(NAMESPACE, CALLER.scope, f"{k}:out", {"status": "ok", "kept": True})
+
+
+async def lose_result(store: MemoryDocStore, fake, how: str, status: str = "ok") -> None:
+    """A finished call without a result to replay: not kept (an earlier attempt's still is), deleted or unreadable."""
+    k = key("c1", "send_email")
+    await store.put(NAMESPACE, CALLER.scope, f"{k}:out", {"status": status, "kept": how != "not kept"})
+    if how != "deleted":
+        await store.put(CONTENT_NAMESPACE, CALLER.scope, k, {"result": "sent #41"})
+    if how == "unreadable":
+        wanted = doc_key(CONTENT_NAMESPACE, CALLER.scope, k)
+        fake.fault("GET", "sessions/", status=400, match=lambda request, _: wanted in str(request.url))
 
 
 def tool_messages(state: dict) -> list[ToolMessage]:
@@ -158,7 +188,7 @@ def test_build_parts_adds_it_after_the_plugins_middleware(store):
 # ── normal path ──
 
 
-async def test_key_reaches_the_tool_and_records_cost_two_calls(store, fake):
+async def test_key_reaches_the_tool_and_records_cost_five_calls(store, fake):
     effects = Effects()
     graph = agent(
         ScriptedModel(messages=iter([call("send_email", to="a"), AIMessage("sent")])),
@@ -169,16 +199,90 @@ async def test_key_reaches_the_tool_and_records_cost_two_calls(store, fake):
     fake.reset_calls()
     await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
     assert effects.done == [("send_email", key("c1", "send_email"))]
-    assert fake.total() == 2  # intent + outcome, no read
-    assert await store.get(NAMESPACE, CALLER.scope, key("c1", "send_email")) == {
-        "tool": "send_email",
-        "args": args_hash({"to": "a"}),
-        "unsafe": True,
-    }
-    assert await store.get(NAMESPACE, CALLER.scope, key("c1", "send_email") + ":out") == {
-        "status": "ok",
+    assert fake.total() == 5  # intent, content, outcome, and the outcome on the intent: a read and a write
+    intent, content, outcome = fake.live("//da-app/")
+    assert intent.metadata["doc_id"] == key("c1", "send_email") and intent.created_at and intent.metadata["updated_at"]
+    assert intent.metadata["data"] == {**INTENT, "status": "ok", "kept": True}
+    assert outcome.metadata["doc_id"] == key("c1", "send_email") + ":out"
+    assert outcome.metadata["data"] == {"status": "ok", "kept": True}
+    assert content.metadata["namespace"] == CONTENT_NAMESPACE
+    assert content.metadata["data"].pop("created_at")
+    assert content.metadata["data"] == {
+        **stamp("t", "r1", CALLER.scope),
         "result": "send_email done",
     }
+
+
+@pytest.mark.parametrize(
+    ("args", "result", "kept"),
+    [
+        ({"to": "a" * 20_000}, "sent", True),  # the arguments are never stored, so they don't count
+        ({"to": "a", "note": float("nan")}, "sent", True),  # not JSON
+        ({"to": "a"}, "x" * (MAX_RESULT_CHARS + 1), False),
+        ({"to": "a"}, "é" * MAX_RESULT_CHARS, False),  # over the document limit once escaped
+    ],
+    ids=["long-arguments", "nan-argument", "long-result", "long-escaped-result"],
+)
+async def test_a_result_that_doesnt_fit_is_not_kept(store, args, result, kept):
+    effects = Effects()
+    effects.result = result
+    model = ScriptedModel(messages=iter([call("send_email", **args), AIMessage("sent")]))
+    graph = agent(model, effects, [ReplaySafetyMiddleware(store)], InMemorySaver())
+    await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
+    k = key("c1", "send_email")
+    content = await store.get(CONTENT_NAMESPACE, CALLER.scope, k)
+    assert (content and content["result"]) == (result if kept else None)
+    outcome = {"status": "ok", "kept": kept}
+    assert await store.get(NAMESPACE, CALLER.scope, f"{k}:out") == outcome
+    assert await store.get(NAMESPACE, CALLER.scope, k) == {**INTENT, "args": args_hash(args), **outcome}
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (ValueError("bad"), {"status": "error", "error": "ValueError"}),
+        (CredentialUnavailable("mail"), {"status": "paused"}),
+    ],
+    ids=["raised", "paused"],
+)
+async def test_a_call_without_a_result_stores_no_content(store, fake, error, outcome):
+    effects = Effects()
+    effects.fail = [error]
+    model = ScriptedModel(messages=iter([call("send_email", to="a")]))
+    graph = agent(model, effects, [ReplaySafetyMiddleware(store)], InMemorySaver())
+    fake.reset_calls()
+    with pytest.raises(type(error)):
+        await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
+    assert fake.total() == 4
+    k = key("c1", "send_email")
+    assert await store.get(CONTENT_NAMESPACE, CALLER.scope, k) is None
+    assert await store.get(NAMESPACE, CALLER.scope, f"{k}:out") == outcome
+    assert await store.get(NAMESPACE, CALLER.scope, k) == {**INTENT, **outcome}
+
+
+async def test_an_approved_second_run_clears_the_first_ones_error(store):
+    effects, saver = Effects(), InMemorySaver()
+    effects.fail = [ValueError("bad")]
+    model = ScriptedModel(messages=iter([call("send_email", to="a"), AIMessage("sent")]))
+    graph = agent(model, effects, [ReplaySafetyMiddleware(store)], saver)
+    with pytest.raises(ValueError):
+        await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
+    assert "__interrupt__" in await graph.ainvoke(None, CONFIG, context=context())
+    await graph.ainvoke(Command(resume={"decisions": [{"type": "approve"}]}), CONFIG, context=context())
+    assert len(effects.done) == 2
+    intent = await store.get(NAMESPACE, CALLER.scope, key("c1", "send_email"))
+    assert intent == {**INTENT, "status": "ok", "kept": True}
+
+
+async def test_a_result_is_kept_when_the_context_has_no_run_id(store):
+    model = ScriptedModel(messages=iter([call("send_email", to="a"), AIMessage("sent")]))
+    graph = agent(model, Effects(), [ReplaySafetyMiddleware(store)], InMemorySaver())
+    bare = SimpleNamespace(user_scope=CALLER.scope, thread_id="t")  # all that the middleware needs
+    out = await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=bare)
+    assert tool_messages(out)[-1].content == "send_email done"
+    k = key("c1", "send_email")
+    assert await store.get(NAMESPACE, CALLER.scope, f"{k}:out") == {"status": "ok", "kept": True}
+    assert (await store.get(CONTENT_NAMESPACE, CALLER.scope, k))["run_id"] == ""
 
 
 @pytest.mark.parametrize("name", ["lookup", "plain"])
@@ -271,18 +375,21 @@ async def test_unsafe_call_that_never_started_runs_without_asking(store, fake):
     out = await graph.ainvoke(None, CONFIG, context=context())
     assert "__interrupt__" not in out
     assert effects.done == [("send_email", key("c1", "send_email"))]
-    assert fake.total() == 3  # read (no intent), intent, outcome
+    assert fake.total() == 6  # a read (no intent), then the five of a new call
 
 
-async def test_completed_call_replayed_returns_the_recorded_result(store):
+@pytest.mark.parametrize(("earlier_version", "calls"), [(False, 3), (True, 2)])
+async def test_completed_call_replayed_returns_the_recorded_result(store, fake, earlier_version, calls):
     """Killed after the outcome was written but before the checkpoint: not run again."""
     effects, saver = Effects(), InMemorySaver()
     await kill_during([call("send_email", to="a")], effects, [ReplaySafetyMiddleware(store)], saver)
-    await store.put(NAMESPACE, CALLER.scope, key("c1", "send_email") + ":out", {"status": "ok", "result": "sent #42"})
+    await finished(store, earlier_version=earlier_version)
     graph = agent(ScriptedModel(messages=iter([AIMessage("ok")])), effects, [ReplaySafetyMiddleware(store)], saver)
+    fake.reset_calls()
     out = await graph.ainvoke(None, CONFIG, context=context())
     assert "__interrupt__" not in out and len(effects.done) == 1
     assert tool_messages(out)[-1].content == "sent #42"
+    assert fake.total() == calls
 
 
 async def test_same_key_with_other_arguments_is_a_conflict(store):
@@ -309,6 +416,103 @@ async def test_paused_outcome_runs_again_without_asking(store):
     assert "__interrupt__" not in out and len(effects.done) == 2
 
 
+@pytest.mark.parametrize("killed_at", ["tool", "content", "outcome"])
+async def test_a_call_killed_in_the_run_after_its_pause_is_not_run_again(store, fake, killed_at):
+    effects, saver = Effects(), InMemorySaver()
+    effects.fail = [CredentialUnavailable("mail")]
+    model = ScriptedModel(messages=iter([call("send_email", to="a")]))
+    graph = agent(model, effects, [ReplaySafetyMiddleware(store)], saver)
+    with pytest.raises(CredentialUnavailable):
+        await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
+
+    if killed_at == "tool":
+        effects.kill_next = True
+    else:  # the tool is done, the write after it is not
+        written = CONTENT_NAMESPACE.encode() if killed_at == "content" else b":out"
+        fake.fault(
+            "POST",
+            "sessions/",
+            exc=lambda *_, **__: Killed(),
+            match=lambda request, _: len(effects.done) == 2 and written in request.content,
+        )
+    graph = agent(ScriptedModel(messages=iter([])), effects, [ReplaySafetyMiddleware(store)], saver)
+    with pytest.raises(Killed):
+        await graph.ainvoke(None, CONFIG, context=context())
+    assert len(effects.done) == 2
+
+    graph = agent(ScriptedModel(messages=iter([AIMessage("sent")])), effects, [ReplaySafetyMiddleware(store)], saver)
+    out = await graph.ainvoke(None, CONFIG, context=context())
+    assert "__interrupt__" not in out and len(effects.done) == 2
+    assert "may already have run" in tool_messages(out)[-1].content
+
+
+@pytest.mark.parametrize("ends", ["killed", "raises"])
+async def test_an_approved_second_run_that_stops_is_not_run_a_third_time(store, ends):
+    """The stored approval must not answer for another run."""
+    effects, saver = Effects(), InMemorySaver()
+    await kill_during([call("send_email", to="a")], effects, [ReplaySafetyMiddleware(store)], saver)
+
+    def fresh(*replies: AIMessage):
+        return agent(ScriptedModel(messages=iter(replies)), effects, [ReplaySafetyMiddleware(store)], saver)
+
+    assert "__interrupt__" in await fresh().ainvoke(None, CONFIG, context=context())
+    if ends == "killed":
+        effects.kill_next = True
+    else:
+        effects.fail = [ValueError("bad")]
+    with pytest.raises(Killed if ends == "killed" else ValueError):
+        await fresh().ainvoke(Command(resume={"decisions": [{"type": "approve"}]}), CONFIG, context=context())
+    out = await fresh(AIMessage("ok")).ainvoke(None, CONFIG, context=context())
+    assert "__interrupt__" not in out and len(effects.done) == 2
+    assert "may already have run" in tool_messages(out)[-1].content
+
+
+@pytest.mark.parametrize("resend", [False, True])
+async def test_the_answer_to_a_tools_own_question_never_runs_it_twice(store, resend):
+    """The tool asks for an approval itself, in the shape of the replay's own question."""
+    paid, kill = [], [True]
+
+    @tool
+    def pay(to: str) -> str:
+        """Pay."""
+        interrupt({"action_requests": [{"name": "pay", "args": {"to": to}}]})
+        paid.append(to)
+        if kill:
+            kill.pop()
+            raise Killed()
+        return "paid"
+
+    pay.metadata = {"replay_safe": False}
+    saver, approve = InMemorySaver(), Command(resume={"decisions": [{"type": "approve"}]})
+
+    def fresh(*replies: AIMessage):
+        return create_deep_agent(
+            model=ScriptedModel(messages=iter(replies)),
+            tools=[pay],
+            middleware=[ReplaySafetyMiddleware(store)],
+            context_schema=RunContext,
+            checkpointer=saver,
+        )
+
+    await fresh(call("pay", to="a")).ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
+    with pytest.raises(Killed):
+        await fresh().ainvoke(approve, CONFIG, context=context())
+    out = await fresh(AIMessage("ok")).ainvoke(approve if resend else None, CONFIG, context=context())
+    assert "__interrupt__" not in out and paid == ["a"]
+    assert "may already have run" in tool_messages(out)[-1].content
+
+
+async def test_a_paused_call_is_not_run_when_that_cant_be_recorded(store, fake):
+    effects, saver = Effects(), InMemorySaver()
+    await kill_during([call("send_email", to="a")], effects, [ReplaySafetyMiddleware(store)], saver)
+    await store.put(NAMESPACE, CALLER.scope, key("c1", "send_email") + ":out", {"status": "paused"})
+    graph = agent(ScriptedModel(messages=iter([AIMessage("sorry")])), effects, [ReplaySafetyMiddleware(store)], saver)
+    fake.fault("PATCH", "sessions/{id}/", status=400)
+    out = await graph.ainvoke(None, CONFIG, context=context())
+    assert len(effects.done) == 1
+    assert "that it runs again couldn't be recorded" in tool_messages(out)[-1].content
+
+
 # ── path 2: a new message after the crash ──
 
 
@@ -326,10 +530,11 @@ async def test_new_message_after_a_kill_tells_the_model_the_outcome_is_unknown(s
     assert "did not complete" in tool_messages(out)[-1].content
 
 
-async def test_new_message_after_a_kill_shows_a_recorded_result(store):
+@pytest.mark.parametrize("earlier_version", [False, True])
+async def test_new_message_after_a_kill_shows_a_recorded_result(store, earlier_version):
     effects, saver = Effects(), InMemorySaver()
     await kill_during([call("send_email", to="a")], effects, [ReplaySafetyMiddleware(store)], saver)
-    await store.put(NAMESPACE, CALLER.scope, key("c1", "send_email") + ":out", {"status": "ok", "result": "sent #42"})
+    await finished(store, earlier_version=earlier_version)
     model = ScriptedModel(messages=iter([AIMessage("done")]))
     graph = agent(model, effects, [ReplaySafetyMiddleware(store)], saver)
     await graph.ainvoke({"messages": [HumanMessage("did it go?")]}, CONFIG, context=context())
@@ -368,6 +573,30 @@ async def test_unsafe_tool_is_not_run_when_its_intent_cant_be_recorded(store, fa
     out = await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
     assert effects.done == []
     assert "intent couldn't be recorded" in tool_messages(out)[-1].content
+
+
+@pytest.mark.parametrize(
+    ("failed", "outcome", "logged"),
+    [
+        ("content", {"status": "ok", "kept": False}, "couldn't keep the result of send_email"),
+        ("outcome", None, "couldn't record the outcome for send_email"),
+        ("copy", {"status": "ok", "kept": True}, "couldn't copy the stored outcome of send_email onto its intent"),
+    ],
+)
+async def test_a_failed_write_after_the_call_is_logged_and_leaves_its_answer(
+    store, fake, caplog, failed, outcome, logged
+):
+    model = ScriptedModel(messages=iter([call("send_email", to="a"), AIMessage("sent")]))
+    graph = agent(model, Effects(), [ReplaySafetyMiddleware(store)], InMemorySaver())
+    method, path = ("PATCH", "sessions/{id}/") if failed == "copy" else ("POST", "sessions/")
+    needle = {"content": f'"{CONTENT_NAMESPACE}"', "outcome": ':out"', "copy": f'"{NAMESPACE}"'}[failed]
+    fake.fault(method, path, status=400, match=lambda request, _: needle.encode() in request.content)
+    out = await graph.ainvoke({"messages": [HumanMessage("go")]}, CONFIG, context=context())
+    assert tool_messages(out)[-1].content == "send_email done"
+    assert [r.getMessage() for r in caplog.records if "Replay" in r.getMessage()] == [f"Replay safety: {logged}"]
+    assert await store.get(NAMESPACE, CALLER.scope, key("c1", "send_email") + ":out") == outcome
+    intent = await store.get(NAMESPACE, CALLER.scope, key("c1", "send_email"))
+    assert intent == {**INTENT, **(outcome if failed == "content" else {"status": "intent"})}
 
 
 async def test_the_ask_renders_as_a_tool_approval(store):
@@ -491,12 +720,14 @@ async def test_safe_tool_whose_record_cant_be_read_runs_again(store, fake):
     assert tool_messages(out)[-1].content == "lookup done"
 
 
-@pytest.mark.parametrize("status", ["ok", "error"])
-async def test_finished_call_without_a_kept_result_is_not_run_again(store, status):
-    """The outcome was written (the result was too long to keep) but the checkpoint wasn't."""
+@pytest.mark.parametrize(
+    ("status", "how"), [("ok", "not kept"), ("error", "not kept"), ("ok", "deleted"), ("ok", "unreadable")]
+)
+async def test_finished_call_without_a_kept_result_is_not_run_again(store, fake, status, how):
+    """The outcome was written but the checkpoint wasn't."""
     effects, saver = Effects(), InMemorySaver()
     await kill_during([call("send_email", to="a")], effects, [ReplaySafetyMiddleware(store)], saver)
-    await store.put(NAMESPACE, CALLER.scope, key("c1", "send_email") + ":out", {"status": status})
+    await lose_result(store, fake, how, status)
     graph = agent(ScriptedModel(messages=iter([AIMessage("ok")])), effects, [ReplaySafetyMiddleware(store)], saver)
     out = await graph.ainvoke(None, CONFIG, context=context())
     assert "__interrupt__" not in out and len(effects.done) == 1
@@ -515,10 +746,11 @@ async def test_unsafe_tool_that_raised_still_asks(store):
     assert out["__interrupt__"] and len(effects.done) == 1
 
 
-async def test_new_message_after_a_finished_call_without_a_kept_result(store):
+@pytest.mark.parametrize("how", ["not kept", "deleted", "unreadable"])
+async def test_new_message_after_a_finished_call_without_a_kept_result(store, fake, how):
     effects, saver = Effects(), InMemorySaver()
     await kill_during([call("send_email", to="a")], effects, [ReplaySafetyMiddleware(store)], saver)
-    await store.put(NAMESPACE, CALLER.scope, key("c1", "send_email") + ":out", {"status": "ok"})
+    await lose_result(store, fake, how)
     model = ScriptedModel(messages=iter([AIMessage("done")]))
     graph = agent(model, effects, [ReplaySafetyMiddleware(store)], saver)
     await graph.ainvoke({"messages": [HumanMessage("did it go?")]}, CONFIG, context=context())

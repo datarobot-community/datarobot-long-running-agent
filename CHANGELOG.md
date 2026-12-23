@@ -7,6 +7,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Unreleased Changes
 
+## 0.1.0
+
+### Breaking
+- `dr start` asks for the agent's name. The workload and Pulumi stacks take it (`<name>-dev`, `<name>-prod`), so two
+  agents on one Pulumi account no longer overwrite each other. To keep an existing agent's data, set
+  `INFRA_DEV_STACK=dev` and `INFRA_STACK=prod` in `.env` before the next deploy.
+- The Pulumi project `agent-infra` is now `long-running-agent-infra`. Before any other task, in `infra/` run
+  `pulumi stack rename <org>/long-running-agent-infra/prod --stack <org>/agent-infra/prod`, and the same for `dev`.
+  `<org>` is your Pulumi organization (`organization` on a local backend). Rename `agent-infra:` keys in
+  `Pulumi.<stack>.yaml` too.
+
+### Added
+- The chat renders math and mermaid diagrams.
+- The sidebar and browser tab show the agent's name.
+
+### Changed
+- Deploy and teardown refresh an expired `dr login` token instead of failing.
+- Deploy stops when a deployed agent's Pulumi stack is missing, instead of moving the agent to an empty memory space.
+- Teardown also removes the empty Pulumi stack.
+- `pulumi-datarobot` 0.14.7: the memory space is created on the Agent Runtime Grid.
+
+### Fixed
+- A rename made as a run ends is no longer overwritten.
+- An approval you already answered no longer shows again.
+- Teardown shows Pulumi's error when it can't reach Pulumi, instead of reporting nothing to delete.
+
 ## 0.0.3
 - Licensed under Apache 2.0 (`LICENSE`).
 - `task deploy` passes `AGENT_CARD_REGISTRY_PATH` from `.env` to the workload. On the Agent Runtime Grid,

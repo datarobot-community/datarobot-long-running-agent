@@ -63,7 +63,7 @@ async def test_find_returns_the_session():
 async def test_create_or_adopt_reports_created():
     StubModel.stored_nonce = None
     session, created = await create_or_adopt(StubModel, object(), key="k")
-    assert created is True and session.data == {"key": "k"}
+    assert created is True and session.data == {"key": "k", "layout_version": 1}
 
 
 async def test_create_or_adopt_reports_adopted():

@@ -1,2 +1,2 @@
-/** The app's name in the sidebar. Rename it here and in `index.html`'s `<title>`. */
-export const APP_NAME = "Long-Running Agent";
+/** The app's name in the sidebar and on the browser tab: the agent's (AGENT_NAME), or a default. */
+export const APP_NAME = window.__APP_CONFIG__?.name || "Long-Running Agent";

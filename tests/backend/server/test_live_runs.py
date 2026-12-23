@@ -14,6 +14,7 @@ from backend.platform import threads as threads_mod
 from backend.platform.identity import Caller, scope_for
 from backend.server.factory import create_app
 from backend.server.live import LiveRun, LiveRuns, ShuttingDown
+from backend.server.routes import MAX_TITLE_CHARS
 from core.storage import RunBusy
 from tests.conftest import fake_settings
 from tests.fakes.gateway import FakeGateway, ok, stall_mid_stream
@@ -159,6 +160,12 @@ async def test_routes(fake, monkeypatch, tmp_path):
             assert "Hi." in replay.text and "RUN_FINISHED" in replay.text
             assert (await client.get("/api/threads/nope/run/events")).status_code == 404
             assert (await client.post("/api/threads/t1/run/cancel")).status_code == 404
+            title = "\N{GRINNING FACE}" * MAX_TITLE_CHARS  # the most JSON a title can take
+            assert (await client.patch("/api/threads/t1", json={"title": title})).status_code == 200
+            assert (await client.patch("/api/threads/t1", json={"title": title + "x"})).status_code == 422
+            new = {"thread_id": "t2", "title": title + "x"}
+            assert (await client.post("/api/threads", json=new)).status_code == 422
+            assert len((await client.get("/api/threads")).json()["threads"]) == 1
         finally:
             await app.state.services.memory.aclose()
 

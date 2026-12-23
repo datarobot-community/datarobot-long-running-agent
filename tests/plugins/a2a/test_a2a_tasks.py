@@ -8,6 +8,7 @@ import json
 import pytest
 
 from backend.platform.doc_store import DocTooLarge, MemoryDocStore
+from core.storage import stamp
 from plugins.a2a.tasks import (
     ANSWERED_KEPT,
     REPLY_JSON,
@@ -29,6 +30,11 @@ async def test_records_are_scoped_to_the_caller(records):
     assert (await records.get("user:alice", "t1"))["context_id"] == "c1"
     assert await records.get("user:bob", "t1") is None
     assert await records.get("user:alice", "x" * 500) is None  # too long for a doc id: not found
+
+
+async def test_a_task_record_is_stamped_as_content(records):
+    record = await records.create("user:a", "t1", "c1")
+    assert stamp("c1", "t1", "user:a").items() <= record.items() and record["created_at"]
 
 
 async def test_finish_and_context_pointer(records):

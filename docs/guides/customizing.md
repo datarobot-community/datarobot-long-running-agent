@@ -1,10 +1,7 @@
 # Customize the agent
 
-Start with the name. The app ships as "Long-Running Agent"; make it yours first:
-
-- `frontend/src/branding.ts`: `APP_NAME`, shown in the sidebar.
-- `frontend/index.html`: `<title>`, shown on the browser tab.
-- `frontend/public/logo.png`: the logo next to the name and on the tab. It links to the home page.
+The sidebar and the browser tab show the agent's name, which `dr start` asks for. The logo next to it is
+`frontend/public/logo.png`. It links to the home page.
 
 Your agent lives in one directory, `agent/` at the repo root, with one file per thing.
 Nothing is registered by hand: `backend/loader.py` scans the directory the first time the profile

@@ -1,4 +1,4 @@
-name: agent-infra
+name: long-running-agent-infra
 description: >-
   Optional DataRobot extras for the agent app workload (a memory space, an API token
   credential). The deploy itself stays `dr workload up` with the committed .datarobot.yaml.

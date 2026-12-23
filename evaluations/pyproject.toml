@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "litellm",
-    "pyyaml>=6.0.4",
+    "pyyaml>=6.0.5",
     "datarobot-genai[eval]>=0.30.3,<0.31.0",
 ]
 

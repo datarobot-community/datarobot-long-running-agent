@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from core.storage import DocStore
+from core.storage import DocStore, content
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +140,8 @@ class TaskRecords:
         return record
 
     async def create(self, scope: str, task_id: str, context_id: str, state: str = "working") -> dict[str, Any]:
-        record = {"task_id": task_id, "context_id": context_id, "state": state, **self._stamp()}
+        data = {"task_id": task_id, "context_id": context_id, "state": state, **self._stamp()}
+        record = content(context_id, task_id, scope, **data)  # its reply, interrupts and error are content
         await self.store.put(NAMESPACE, scope, f"task:{task_id}", record)
         return record
 

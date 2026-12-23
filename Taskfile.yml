@@ -11,15 +11,21 @@ env:
 vars:
   RUFF_VERSION: 0.17.5
   PY_DIRS: core backend plugins agent examples tests scripts infra
-  # The deployed stack's outputs (MEMORY_SPACE_ID, ...) as env vars, over the dev ids .env holds,
-  # for `dr workload up`, which reads them through `$NAME` in .datarobot.yaml. Fails when the stack
-  # doesn't exist, so a deploy never falls back to the dev ids. JSON, not `--shell`, which prints
-  # PowerShell on Windows; infra/stack_outputs.py turns it into exports for Task's POSIX shell.
-  DEPLOYED_STACK_ENV: |
-    set -e
-    outputs=$(cd infra && PULUMI_SKIP_UPDATE_CHECK=1 PULUMI_CONFIG_PASSPHRASE="${PULUMI_CONFIG_PASSPHRASE-}" \
-      pulumi stack output --json --non-interactive --stack "${INFRA_STACK:-prod}")
-    exports=$(printf '%s' "$outputs" | (cd infra && uv run --quiet python stack_outputs.py))
+  # A fresh token from the dr login written to .env, then exported here, since Task read .env at
+  # start. A `dr login` token can expire within the hour. Only the token is taken, so other values
+  # set in the shell still win over .env. Without .env (CI passes the token in the environment)
+  # it does nothing. Tasks that call DataRobot run this first.
+  FRESH_TOKEN: |
+    if [ -f {{shellQuote (joinPath .ROOT_DIR ".env")}} ]; then
+      (cd {{shellQuote .ROOT_DIR}} && dr dotenv update >&2) || { echo "dr dotenv update failed: run dr auth login" >&2; exit 1; }
+      token=$(set -a && . {{shellQuote (joinPath .ROOT_DIR ".env")}} && printf '%s' "$DATAROBOT_API_TOKEN") || exit 1
+      export DATAROBOT_API_TOKEN="$token"
+    fi
+  # The deployed stack's ids (MEMORY_SPACE_ID, ...) and the agent's name as env vars, for `dr workload up` to fill `$NAME` in
+  # .datarobot.yaml. .env holds the dev stack's ids under the same names, so without this a deploy would use them.
+  # Two steps, since `eval "$(...)"` hides a failure.
+  EXPORT_DEPLOYED_IDS: |
+    exports=$(cd infra && uv run --quiet python stack.py exports) || exit 1
     eval "$exports"
 
 includes:
@@ -36,6 +42,7 @@ tasks:
       - dr dotenv update
       # Re-read .env: this process loaded it before the questions, and a child's dotenv never
       # overrides inherited values. dr writes shell exports into .env, so those still win.
+      - set -a && . ./.env && set +a && uv run --no-project infra/stack.py start
       - set -a && . ./.env && set +a && task check:contract
       - set -a && . ./.env && set +a && task install
       - set -a && . ./.env && set +a && task infra:up:dev
@@ -149,7 +156,7 @@ tasks:
   # owns the agent. See docs/concepts/resources.md.
   infra:apply:
     internal: true
-    desc: '`pulumi up` the stack {{.STACK}} (created if missing), without asking'
+    desc: '`pulumi up` the {{.KIND}} stack, without asking'
     dir: infra
     silent: true
     env:
@@ -157,40 +164,34 @@ tasks:
     cmds:
       - |
         set -e
+        {{.FRESH_TOKEN}}
         if ! command -v pulumi >/dev/null 2>&1; then
           echo "infra: pulumi is not installed (https://www.pulumi.com/docs/install/). The app needs its memory space and use case."
           exit 1
         fi
-        if ! pulumi whoami --non-interactive >/dev/null 2>&1; then
+        if ! pulumi whoami --non-interactive >/dev/null; then
           echo "infra: pulumi is not logged in. Run \`pulumi login\` (Pulumi Cloud) or \`pulumi login --local\`."
           exit 1
         fi
         # A local backend needs the variable set; an empty passphrase is a valid one.
         export PULUMI_CONFIG_PASSPHRASE="${PULUMI_CONFIG_PASSPHRASE-}"
-        # From .env or the shell (Task's dotenv values reach the script's env, not template vars).
-        stack="{{.STACK}}"
         uv sync -q --all-extras
-        # Create the stack on first use. `pulumi stack --stack` is a read-only, per-command check:
-        # it reports whether the stack exists without changing the selected stack, and needs no grep,
-        # so Task's built-in shell runs it on Windows too (`pulumi up` targets --stack regardless).
-        if ! pulumi stack --stack "$stack" --show-name --non-interactive >/dev/null 2>&1; then
-          pulumi stack init "$stack" --no-select --non-interactive
-        fi
+        stack=$(uv run --quiet python stack.py up {{.KIND}})
         # INFRA_OUTPUTS picks the file __main__.py writes the outputs to.
         INFRA_OUTPUTS={{.OUTPUTS}} pulumi up --yes --non-interactive --stack "$stack"
 
   infra:up:dev:
     aliases: [infra:up-dev, infra:deploy-dev]
-    desc: 'The dev stack (INFRA_DEV_STACK, default dev): its use case and memory space, for local runs. Writes DATAROBOT_USE_CASE_ID and MEMORY_SPACE_ID to .env'
+    desc: 'The dev stack (infra/stack.py names it): its use case and memory space, for local runs. Writes DATAROBOT_USE_CASE_ID and MEMORY_SPACE_ID to .env'
     cmds:
       - task: infra:apply
-        vars: { STACK: '${INFRA_DEV_STACK:-dev}', OUTPUTS: dotenv }
+        vars: { KIND: dev, OUTPUTS: dotenv }
 
   infra:up:prod:
-    desc: 'The deployed stack (INFRA_STACK, default prod): its use case and memory space. Writes .deploy.env; `task deploy` reads the ids from the stack'
+    desc: 'The deployed stack (infra/stack.py names it): its use case and memory space. Writes .deploy.env; `task deploy` reads the ids from the stack'
     cmds:
       - task: infra:apply
-        vars: { STACK: '${INFRA_STACK:-prod}', OUTPUTS: deploy }
+        vars: { KIND: prod, OUTPUTS: deploy }
 
   infra:up:
     desc: Both stacks (infra:up:dev, then infra:up:prod)
@@ -200,35 +201,31 @@ tasks:
 
   infra:remove:
     internal: true
-    desc: '`pulumi destroy` the stack {{.STACK}}, without asking'
+    desc: '`pulumi destroy` the {{.KIND}} stack and remove it, without asking'
     dir: infra
     env:
       PULUMI_SKIP_UPDATE_CHECK: '1'
     silent: true
     cmds:
       - |
+        set -e
+        {{.FRESH_TOKEN}}
         export PULUMI_CONFIG_PASSPHRASE="${PULUMI_CONFIG_PASSPHRASE-}"
-        stack="{{.STACK}}"
-        # A stack that was never created has nothing to delete, so `infra:down` goes on to the next one.
-        # `pulumi stack --stack` is a read-only, per-command existence check: it leaves the selected
-        # stack unchanged and needs no grep, so this runs under Task's built-in shell on Windows too.
-        if ! pulumi stack --stack "$stack" --show-name --non-interactive >/dev/null 2>&1; then
-          echo "infra: no stack $stack, nothing to delete."
-          exit 0
-        fi
-        pulumi destroy --yes --non-interactive --stack "$stack"
+        # Creates a stack that was never made or is already gone, so `infra:down` goes on to the next one.
+        stack=$(uv run --quiet python stack.py select {{.KIND}})
+        pulumi destroy --yes --remove --non-interactive --stack "$stack"
 
   infra:down:prod:
-    desc: 'Delete the deployed stack (INFRA_STACK, default prod) and everything in it, memory space and its threads included'
+    desc: 'Delete the deployed stack (infra/stack.py names it) and everything in it, memory space and its threads included'
     cmds:
       - task: infra:remove
-        vars: { STACK: '${INFRA_STACK:-prod}' }
+        vars: { KIND: prod }
 
   infra:down:dev:
-    desc: 'Delete the dev stack (INFRA_DEV_STACK, default dev) and everything in it, memory space and its threads included'
+    desc: 'Delete the dev stack (infra/stack.py names it) and everything in it, memory space and its threads included'
     cmds:
       - task: infra:remove
-        vars: { STACK: '${INFRA_DEV_STACK:-dev}' }
+        vars: { KIND: dev }
 
   infra:down:
     desc: Delete both stacks (infra:down:dev, then infra:down:prod)
@@ -243,7 +240,8 @@ tasks:
     cmds:
       - task: infra:up:prod
       - |
-        {{.DEPLOYED_STACK_ENV}}
+        {{.FRESH_TOKEN}}
+        {{.EXPORT_DEPLOYED_IDS}}
         dr workload up {{.CLI_ARGS}}
 
   teardown:
@@ -251,10 +249,16 @@ tasks:
     env:
       DATAROBOT_CLI_FEATURE_WORKLOAD: 'true'
     cmds:
-      - 'dr workload delete --purge {{.CLI_ARGS}}'
+      - |
+        {{.FRESH_TOKEN}}
+        dr workload delete --purge {{.CLI_ARGS}}
       # dr removes workloadId from the manifest once the workload is gone. Still there: the
       # delete was declined, so the stack and its threads stay.
-      - cmd: '! grep -q "^workloadId:" .datarobot.yaml'
+      - cmd: |
+          if grep -q "^workloadId:" .datarobot.yaml; then
+            echo "teardown: the workload was not deleted, so the stack stays." >&2
+            exit 1
+          fi
         silent: true
       - task: infra:down:prod
 
@@ -264,5 +268,6 @@ tasks:
       DATAROBOT_CLI_FEATURE_WORKLOAD: 'true'
     cmds:
       - |
-        {{.DEPLOYED_STACK_ENV}}
+        {{.FRESH_TOKEN}}
+        {{.EXPORT_DEPLOYED_IDS}}
         dr workload up --dry-run --diff

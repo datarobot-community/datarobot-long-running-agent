@@ -39,6 +39,7 @@ class RunContext:
     credentials: Annotated[InstanceOf[RunCredentials], SkipJsonSchema()] = field(  # ty: ignore[not-callable]
         default_factory=RunCredentials, repr=False, compare=False
     )
+    run_id: str = ""  # stamped on the content records the run writes
 
     @property
     def user_scope(self) -> str:

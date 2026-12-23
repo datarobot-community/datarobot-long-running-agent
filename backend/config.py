@@ -29,6 +29,8 @@ class Settings(WorkflowConfig):
     """Every setting, as ``read_settings`` loads it; ``settings_model`` adds a field per plugin
     section."""
 
+    # Shown in the chat UI (frontend/src/branding.ts has the default).
+    agent_name: str | None = None
     datarobot_endpoint: str
     # The app's own token. Unset on a workload with workload identity: read ``app_token``.
     datarobot_api_token: str = Field("", json_schema_extra=env(secret=True))

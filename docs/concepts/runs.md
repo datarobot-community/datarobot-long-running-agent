@@ -20,7 +20,7 @@ run only. The next run on the thread overwrites it.
 | `run_id` | The AG-UI run id |
 | `owner` | The caller's user scope, the boundary the thread is keyed by. No user id or email |
 | `started_at` / `heartbeat_at` / `finished_at` | UTC ISO timestamps |
-| `interrupt` | The pending approvals, when `paused`: why the run is parked |
+| `interrupt_ids` | The ids of the pending approvals, when `paused`: why the run is parked. The route below returns the approvals as `interrupt`, `null` while a run is `running` or when they can't be read |
 | `resumed` | For a resume, the answers it carried: `interruptId` and `status` |
 | `error_type` | For `error`, the error code or exception type. Never the message |
 | `agent_version` | The [agent version](agent-version.md) the run started under |
@@ -66,12 +66,12 @@ Measured with `MEMORY_CALL_COUNTS` against the in-memory fake (`test_run_record.
 
 | Run | Calls before | Calls after |
 |---|---|---|
-| New thread | 15 | 21 |
-| Follow-up | 16 | 22 |
-| Follow-up that pauses | 15 | 21 |
-| Resume (deny) | 11 | 16 |
+| New thread | 15 | 24 |
+| Follow-up | 16 | 24 |
+| Follow-up that pauses | 15 | 22 |
+| Resume (deny) | 11 | 19 |
 
-Of these, the record costs 1 to 3 calls and the [event log](live-runs.md#event-log) 3 or 4. Add one
+Of these, the record costs 2 to 4 calls and the [event log](live-runs.md#event-log) 3 or 4. Add one
 batch per second while the run streams, one PATCH every 5 seconds for the heartbeat, and one when
 a run ends in `error`, `cancelled` or `interrupted`.
 
@@ -84,5 +84,5 @@ These parts stay with the platform:
 - Resuming without a caller, or acting for the recorded `owner` without one.
 - Running a paused run on the agent version it started under. The template only detects the
   change.
-- Retention. The record lives as long as the thread and is deleted with it. There is no TTL,
-  retention class or legal hold, and earlier runs on a thread aren't kept.
+- Retention. The record lives as long as the thread and is deleted with it. There is no TTL
+  or legal hold, and earlier runs on a thread aren't kept.

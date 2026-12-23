@@ -3,9 +3,9 @@
 Layout inside one app-wide memory space:
 
 * ``ThreadSession``     one session per (user scope, AG-UI thread): the chat history. Metadata
-                        holds the title, message order, any pending interrupts, and the
+                        holds the message order, the ids of any pending interrupts, and the
                         record of the thread's latest run (see ``docs/concepts/runs.md``).
-* ``ThreadMessage``     one ``message`` event per AG-UI message in that thread.
+* ``ThreadMessage``     one ``message`` event per AG-UI message in that thread, and per pause.
 * ``RunLog``            one session per run: the run's AG-UI events, ranged by its thread.
 * ``RunEvent``          one ``status`` event per AG-UI event, split into parts when it is
                         over the 100k-character limit.
@@ -38,6 +38,8 @@ from datarobot.application_utils.persistence import (
     DRSession,
 )
 
+from core.storage import LAYOUT_VERSION
+
 from ..config import Settings
 from . import telemetry
 from .resilience import RetryTransport
@@ -45,6 +47,7 @@ from .resilience import RetryTransport
 PAGE_SIZE = 100
 BATCH_SIZE = 200
 MAX_CONTENT_CHARS = 100_000
+MAX_EVENT_FIELDS_BYTES = 65_536  # of JSON, non-ASCII escaped: an event's fields next to its content
 # Limits ``post_records`` works within.
 CHUNK_CHARS = MAX_CONTENT_CHARS - 1_000
 BATCH_CHARS = 2_000_000
@@ -63,11 +66,14 @@ class ThreadSession(DRSession):
     thread_key: Annotated[str, DRDeduplicationKey]
     rev: Annotated[int, DRConcurrencyField] = 0
     thread_id: str = ""
-    title: str = ""
+    title: str = ""  # layout 0 only, now a document (threads.TITLE)
+    titled: bool = False  # its title document exists, so a save writes none
     updated_at: str = ""
     message_order: list[str] = []
-    interrupt: list[dict[str, Any]] | None = None
+    interrupt: list[dict[str, Any]] | None = None  # layout 0 only, now a ThreadMessage per pause
+    interrupt_ids: list[str] = []
     nonce: str = ""  # see create_or_adopt
+    layout_version: int = 0
     # The run record: the thread's latest run, written at submission and kept current.
     status: str = ""  # running | completed | paused | error | cancelled | interrupted
     run_id: str = ""
@@ -84,7 +90,17 @@ class ThreadSession(DRSession):
     cancel_run_id: str = ""  # the run a cancel from any replica asked to stop (request_cancel)
 
 
-class ThreadMessage(DREvent, session=ThreadSession):
+class ContentEvent(DREvent):
+    """An event that holds content, with its ``stamp``."""
+
+    thread_id: str = ""
+    run_id: str = ""
+    owner: str = ""
+    retention_class: str = ""
+    layout_version: int = 0
+
+
+class ThreadMessage(ContentEvent, session=ThreadSession):
     __event_type__ = "message"
 
     message_id: str = ""
@@ -97,9 +113,10 @@ class RunLog(DRSession):
     thread_key: Annotated[str, DRRangeKey]
     log_key: Annotated[str, DRDeduplicationKey]
     nonce: str = ""  # see create_or_adopt
+    layout_version: int = 0
 
 
-class RunEvent(DREvent, session=RunLog):
+class RunEvent(ContentEvent, session=RunLog):
     __event_type__ = "status"
 
     record_id: str = ""  # groups the parts of one AG-UI event
@@ -112,9 +129,10 @@ class CheckpointLog(DRSession):
 
     log_key: Annotated[str, DRDeduplicationKey]
     nonce: str = ""  # see create_or_adopt
+    layout_version: int = 0
 
 
-class CheckpointRecord(DREvent, session=CheckpointLog):
+class CheckpointRecord(ContentEvent, session=CheckpointLog):
     __event_type__ = "status"
 
     kind: str = ""  # "checkpoint" | "blob" | "write"
@@ -129,10 +147,10 @@ S = TypeVar("S", bound=DRSession)
 E = TypeVar("E", bound=DREvent)
 
 
-async def find(cls: type[S], space: DRMemorySpace, **dedup: Any) -> S | None:
-    """Look a session up by its dedup key (one list call); ``None`` when there is none."""
+async def find(cls: type[S], space: DRMemorySpace, **key: Any) -> S | None:
+    """Look a session up by its dedup key (one list call) or its ``id`` (one GET); ``None`` when there is none."""
     try:
-        return cast(S, await cls.get(space, **dedup))  # the SDK's get() returns the base class
+        return cast(S, await cls.get(space, **key))  # the SDK's get() returns the base class
     except DRMemoryNotFoundError:
         return None
 
@@ -142,10 +160,11 @@ async def create_or_adopt(cls: type[S], space: DRMemorySpace, **fields: Any) -> 
 
     The SDK hides the difference; a fresh nonce only survives in the response when this
     call's body was the one stored. Callers use it to skip lookups for brand-new sessions.
-    ``cls`` must declare a ``nonce: str`` metadata field.
+    ``cls`` must declare the metadata fields ``nonce: str`` and ``layout_version: int``.
     """
     nonce = uuid.uuid4().hex
-    session = cast(S, await cls.post(space, nonce=nonce, **fields))  # the SDK's post() returns the base class
+    # The SDK's post() returns the base class.
+    session = cast(S, await cls.post(space, nonce=nonce, layout_version=LAYOUT_VERSION, **fields))
     stored: str = getattr(session, "nonce")  # raises if ``cls`` lacks the field
     return session, stored == nonce
 
@@ -197,8 +216,8 @@ async def iter_events(event_cls: type[E], session: DRSession, offset: int = 0) -
         offset += len(page)
 
 
-async def all_events(event_cls: type[E], session: DRSession) -> list[E]:
-    events = [e async for e in iter_events(event_cls, session)]
+async def all_events(event_cls: type[E], session: DRSession, offset: int = 0) -> list[E]:
+    events = [e async for e in iter_events(event_cls, session, offset)]
     events.sort(key=lambda e: e.sequence_id)
     return events
 

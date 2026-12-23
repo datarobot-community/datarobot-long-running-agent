@@ -1,6 +1,14 @@
 # Questions `dr dotenv setup` (and `dr start`) asks to write .env. Endpoint and token come from
 # your `dr auth login`. Every variable is described in docs/reference/configuration.md.
 root:
+  # `task start` writes it into .datarobot.yaml (infra/stack.py).
+  - env: AGENT_NAME
+    type: string
+    optional: false
+    help: >
+      What is your agent called, for example sales-agent? The chat UI shows it, and it names the workload
+      and the Pulumi stacks, so each agent needs its own name.
+
   - key: llm_source
     default: gateway
     optional: false

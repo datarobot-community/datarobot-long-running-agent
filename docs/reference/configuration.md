@@ -31,6 +31,7 @@ These settings apply to every deployment.
 | Key | Env var | Default | Purpose |
 |---|---|---|---|
 | `datarobot_endpoint` / `datarobot_api_token` | `DATAROBOT_ENDPOINT` / `DATAROBOT_API_TOKEN` | Required; the token not with workload identity | DataRobot API base URL (the `/api/v2` form) and API token. On a workload, the platform injects the endpoint and the `api-key` env source the token. Without a token the app uses the workload identity token ([Workload identity](../concepts/workload-identity.md)) |
+| `agent_name` | `AGENT_NAME` | Unset | The name in the chat UI's sidebar and on the browser tab. `task deploy` sets it to `name` in `.datarobot.yaml`. Unset: "Long-Running Agent" |
 | `llm_model` | `LLM_MODEL` | `anthropic/claude-haiku-4-5-20251001` | [LLM Gateway](https://docs.datarobot.com/en/docs/agentic-ai/genai-code/dr-llm-gateway.html) model, or with `LLM_WORKLOAD_ID` or `LLM_BASE_URL`, the model name that server expects (sent as it is) |
 | `llm_workload_id` | `LLM_WORKLOAD_ID` | Unset | Call the LLM served by this DataRobot workload (a custom model or NIM) at `{DATAROBOT_ENDPOINT}/endpoints/workloads/<id>/v1` instead of the LLM Gateway. Not `WORKLOAD_ID`, the agent's own workload |
 | `llm_base_url` | `LLM_BASE_URL` | Unset | Any OpenAI-compatible base URL, for a workload the URL above can't reach (such as one behind a per-enclave host). Wins over `LLM_WORKLOAD_ID`. Called with `DATAROBOT_API_TOKEN` |

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -25,6 +26,25 @@ type CheckpointStore = BaseCheckpointSaver[str]
 
 # The ``DocStore`` scope for documents not tied to a user; user scopes come from ``Caller.scope``.
 APP_SCOPE = "app"
+
+CONTENT = "content"  # the retention class of a content record: what a user or a tool wrote
+LAYOUT_VERSION = 1  # a record without one reads as 0 and may hold content in its metadata
+
+
+def stamp(thread_id: str, run_id: str, owner: str) -> dict[str, Any]:
+    """The fields of every content record, next to its creation time."""
+    return {
+        "thread_id": thread_id,
+        "run_id": run_id,
+        "owner": owner,
+        "retention_class": CONTENT,
+        "layout_version": LAYOUT_VERSION,
+    }
+
+
+def content(thread_id: str, run_id: str, owner: str, **data: Any) -> dict[str, Any]:
+    """``data`` as a content document. ``created_at`` is this write's: the service keeps a replaced one's first."""
+    return {**stamp(thread_id, run_id, owner), "created_at": datetime.now(UTC).isoformat(), **data}
 
 
 class DocStore(Protocol):
@@ -95,7 +115,7 @@ class ThreadStore(Protocol):
     """
 
     async def ensure_thread(self, scope: str, thread_id: str, title: str | None = None) -> dict[str, Any]:
-        """Create the thread if missing. Returns ``{"thread_id", "title"}``."""
+        """Create the thread if missing, and title one that has no title. Returns ``{"thread_id", "title"}``."""
         ...
 
     async def start_run(

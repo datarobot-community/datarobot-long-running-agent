@@ -11,11 +11,16 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from ag_ui.core import RunAgentInput
+from langchain_core.tools import tool
 
+import backend.graph
+from agent.tools.send_message import INTERRUPT_ON
+from backend.loader import Profile
 from backend.platform import threads as threads_mod
 from backend.platform.memory import ThreadSession
 from backend.platform.threads import run_status
 from backend.server.factory import build_services, create_app
+from backend.server.replay_safety import args_hash
 from backend.server.run_version import _canon, agent_version
 from core.storage import RunBusy
 from tests.conftest import fake_settings
@@ -53,7 +58,7 @@ async def test_completed_run_is_recorded(rig):
     assert meta["owner"] == CALLER.scope
     assert meta["run_id"] == result.events[0].run_id
     assert meta["started_at"] <= meta["heartbeat_at"] <= meta["finished_at"]
-    assert meta["title"] == "hello"
+    assert "hello" not in json.dumps(meta)
     # The input posted at submission is the snapshot's user message, stored once.
     assert await history_ids(services) == result.snapshot_ids()
 
@@ -65,7 +70,7 @@ async def test_pause_and_resume_are_recorded(rig):
     [interrupt] = paused.interrupts()
     meta = record(rig.fake)
     assert meta["status"] == "paused"  # the parked reason is the pending interrupt
-    assert [i["id"] for i in meta["interrupt"]] == [interrupt.id]
+    assert meta["interrupt_ids"] == [interrupt.id] and "ada@example.com" not in json.dumps(meta)
 
     rig.gateway.script(ok("Not sent."))
     resumed = await run(
@@ -73,9 +78,126 @@ async def test_pause_and_resume_are_recorded(rig):
     )
     assert resumed.finished
     meta = record(rig.fake)
-    assert meta["status"] == "completed" and meta["interrupt"] is None
+    assert meta["status"] == "completed" and meta["interrupt_ids"] == []
     assert meta["resumed"] == [{"interruptId": interrupt.id, "status": "resolved"}]
     assert meta["run_id"] == resumed.events[0].run_id
+
+
+async def test_a_pause_that_cant_be_read_stops_neither_the_status_nor_the_resume(rig):
+    rig.gateway.script(tool_call(*SEND), ok("Not sent."))
+    services = rig.services()
+    [interrupt] = (await run(services, "t1", "Tell Ada the build is green")).interrupts()
+    [thread] = rig.fake.live("//da-thread/")
+    unread = rig.fake.fault("GET", "sessions/{id}/events/", status=400, times=2, match=lambda _, s: s is thread)
+    view = await services.threads.run_record(CALLER.scope, "t1")
+    assert view is not None and (view["status"], view["interrupt"]) == ("paused", None)
+    answer = {"interruptId": interrupt.id, "status": "resolved", "payload": {"approved": False}}
+    assert (await run(services, "t1", resume=[answer])).finished
+    assert unread.hits == 2
+
+
+async def test_a_pause_too_large_to_store_leaves_the_turns_messages(rig, monkeypatch):
+    monkeypatch.delitem(INTERRUPT_ON["send_message"], "description")  # the default one repeats the arguments
+    rig.gateway.script(tool_call("send_message", {"to": "ada@example.com", "body": "x" * 40_000}))
+    paused = await run(rig.services(), "t1", "Tell Ada the build is green")
+    assert paused.interrupts()
+    history = await rig.services().threads.history(CALLER.scope, "t1")
+    assert [m["id"] for m in history["messages"]] == paused.snapshot_ids()
+    assert record(rig.fake)["interrupt_ids"] == []  # the pause was refused, so the record names none
+
+
+@pytest.mark.parametrize("pauses_again", [False, True])
+async def test_an_answered_pause_is_not_shown_again_when_the_save_fails(rig, pauses_again):
+    services = rig.services()
+    rig.gateway.script(tool_call(*SEND, "c1"))
+    [first] = (await run(services, "t1", "Tell Ada the build is green")).interrupts()
+    too_large = "x" * 70_000
+    rig.gateway.script(
+        tool_call("send_message", {**SEND[1], "body": too_large}, "c2") if pauses_again else ok(too_large)
+    )
+    answer = {"interruptId": first.id, "status": "resolved", "payload": {"approved": True}}
+    assert bool((await run(services, "t1", resume=[answer])).interrupts()) == pauses_again
+    assert (await services.threads.history(CALLER.scope, "t1"))["interrupt"] is None
+    [thread] = await services.threads.list_threads(CALLER.scope)
+    assert not thread["pending_interrupt"] and thread["status"] == ("paused" if pauses_again else "completed")
+
+
+async def test_a_new_pause_stays_when_the_answer_to_its_save_is_lost(rig):
+    rig.gateway.script(tool_call(*SEND))
+    services = rig.services()
+    lost = rig.fake.fault(
+        "PATCH", "sessions/{id}/", status=400, after_apply=True, match=lambda r, _: b'"status":"paused"' in r.content
+    )
+    [interrupt] = (await run(services, "t1", "Tell Ada the build is green")).interrupts()
+    assert lost.hits == 1
+    history = await services.threads.history(CALLER.scope, "t1")
+    assert [i["id"] for i in history["interrupt"] or []] == [interrupt.id]
+
+
+def split(fake) -> tuple[list[dict], str]:
+    """The stamped content of every live record, and the JSON of every other record."""
+    content, metadata = [], []
+    for session in fake.live():
+        kind = session.metadata.get("namespace") or session.description.split("/")[2]
+        # Only a document can be content itself: a thread's record and its logs hold theirs in events.
+        document = session.metadata.get("data", {}) if kind in ("title", "tool_io") else {}
+        records = [({**vars(session), "events": []}, document, session.created_at)]
+        records += [(event, event["body"], event["createdAt"]) for event in session.events]
+        for record, body, created_at in records:
+            if body.get("retention_class") == "content":
+                assert kind in ("da-thread", "da-ckpt", "da-runlog", "title", "tool_io")
+                content.append({"created_at": created_at, **body})
+            else:
+                metadata.append(record)
+    return content, json.dumps(metadata)
+
+
+async def test_no_content_in_any_metadata_record(rig, monkeypatch):
+    @tool
+    def charge(card: str) -> str:
+        """Charge a card."""
+        return card.replace("ARGUMENT", "RESULT")
+
+    charge.metadata = {"replay_safe": False}
+    profile = Profile("Charge.", tools=[charge], interrupt_on={"charge": {"allowed_decisions": ["approve", "reject"]}})
+    monkeypatch.setitem(backend.graph.PROFILES, "charge", lambda: profile)
+    backend.graph.get_profile.cache_clear()
+    services = rig.services(agent_profile="charge")
+    runs: set[str] = set()
+
+    async def step(reply, written: list[str], **kwargs) -> list[dict]:
+        rig.gateway.script(reply)
+        result = await run(services, "t1", **kwargs)
+        assert result.finished, result.error
+        runs.add(result.events[0].run_id)
+        content, metadata = split(rig.fake)
+        assert "ANSWERED" not in metadata and "retention_class" not in metadata
+        for text in written:
+            assert text not in metadata
+            assert text in json.dumps(content)
+        for body in content:
+            assert (body["thread_id"], body["owner"], body["layout_version"]) == ("t1", CALLER.scope, 1)
+            assert body["run_id"] in runs and body["created_at"]
+        assert {s.metadata["layout_version"] for s in rig.fake.live()} == {1}
+        checkpoints = [e["body"] for s in rig.fake.live("//da-ckpt/") for e in s.events]  # encoded, so no text shows
+        assert checkpoints and all(body["retention_class"] == "content" for body in checkpoints)
+        payload = {"approved": True, "reason": "ANSWERED"}
+        return [{"interruptId": i.id, "status": "resolved", "payload": payload} for i in result.interrupts()]
+
+    written = ["PROMPT", "ARGUMENT-1"]
+    answers = await step(tool_call("charge", {"card": "ARGUMENT-1"}, "c1"), written, text="PROMPT")
+    written += ["RESULT-1", "ARGUMENT-2"]
+    answers = await step(tool_call("charge", {"card": "ARGUMENT-2"}, "c2"), written, resume=answers)
+    assert not await step(ok("ANSWER"), [*written, "RESULT-2", "ANSWER"], resume=answers)
+    documents = rig.fake.live("//da-app/")
+    intents = [d for d in documents if "unsafe" in d.metadata["data"]]
+    contents = [d.metadata["data"] for d in documents if d.metadata["namespace"] == "tool_io"]
+    cards = [{"card": "ARGUMENT-1"}, {"card": "ARGUMENT-2"}]
+    assert [c["result"] for c in contents] == ["RESULT-1", "RESULT-2"] and "args" not in contents[0]
+    assert [i.metadata["data"]["args"] for i in intents] == [args_hash(card) for card in cards]
+    for intent in intents:
+        assert intent.metadata["data"]["status"] == "ok" and intent.created_at < intent.metadata["updated_at"]
+    backend.graph.get_profile.cache_clear()
 
 
 async def test_input_is_durable_before_the_agent_answers(rig):
@@ -109,15 +231,16 @@ async def test_failed_start_write_fails_the_run_before_the_agent(rig):
 
 @pytest.mark.parametrize(
     ("kind", "before", "after"),
-    [("new", 15, 23), ("follow-up", 16, 24), ("pause", 15, 21), ("resume", 11, 18)],
+    [("new", 15, 24), ("follow-up", 16, 24), ("pause", 15, 22), ("resume", 11, 19)],
 )
 async def test_memory_calls_per_run(rig, kind, before, after):
     """Memory Service calls per run, default profile. ``before`` is d4708b3, without the record
     or the event log.
 
-    The record: a new thread pays the lookup, the input event and the finishing patch (+3); a
-    follow-up or pause the start patch and the input event (+2, the lookup moves to the start);
-    a resume only the start patch (+1).
+    The record: a new thread pays the lookup, the title, the input event and the finishing patch
+    (+4); a follow-up or pause the start patch and the input event (+2, the lookup moves to the
+    start), and a pause its own event (+1); a resume the start patch and the read of the pause it
+    answers (+2).
 
     The event log: creating it, listing the thread's older logs and one batch of events (+3),
     plus deleting the previous run's log on a thread that had one (+1). A run that streams
@@ -356,7 +479,7 @@ async def test_version_mismatch_on_resume_can_be_refused(rig):
     assert resumed.events[0].code == "RUN_VERSION_MISMATCH"
     assert calls == 0
     meta = record(rig.fake)  # untouched: still paused, under the old version
-    assert meta["status"] == "paused" and meta["agent_version"] == old and meta["interrupt"]
+    assert meta["status"] == "paused" and meta["agent_version"] == old and meta["interrupt_ids"]
 
 
 async def test_same_version_and_finished_threads_are_not_flagged(rig):

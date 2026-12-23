@@ -6,7 +6,12 @@ import type { CommandsConfig } from "./commands";
 
 declare global {
   interface Window {
-    __APP_CONFIG__?: { basePath?: string; plugins?: Record<string, unknown>; commands?: CommandsConfig };
+    __APP_CONFIG__?: {
+      name?: string | null;
+      basePath?: string;
+      plugins?: Record<string, unknown>;
+      commands?: CommandsConfig;
+    };
   }
 }
 

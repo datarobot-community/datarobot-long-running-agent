@@ -53,10 +53,19 @@ Local runs and the deployment never share a memory space or a use case.
 
 | Stack | Name | Updated by | Ids reach the app through |
 |---|---|---|---|
-| Dev | `INFRA_DEV_STACK`, default `dev` | `task start` | `.env`, written by Pulumi |
-| Deployed | `INFRA_STACK`, default `prod` | `task deploy` | the environment of `dr workload up`, which fills `$NAME` in `.datarobot.yaml` |
+| Dev | `<agent name>-dev`, or `INFRA_DEV_STACK` | `task start` | `.env`, written by Pulumi |
+| Deployed | `<agent name>-prod`, or `INFRA_STACK` | `task deploy` | the environment of `dr workload up`, which fills `$NAME` in `.datarobot.yaml` |
 
-A second deployment is a second stack: set `INFRA_STACK` and give the workload its own name.
+The agent's name is `name` in `.datarobot.yaml`. `dr start` asks for it and creates both stacks, still empty. If either
+exists, it stops: another agent on your Pulumi account has the name, so pick a different one. In another clone, give
+`dr start` the same name: it stops on a different one.
+
+- Developers of one agent who share a Pulumi organization share its dev stack too. For a dev stack of your own, set
+  `INFRA_DEV_STACK` in `.env`.
+- `task deploy` stops when `.datarobot.yaml` has a `workloadId` but the deployed stack is not found: a new stack would
+  move the agent to an empty memory space. Log in to the Pulumi account that has the stack. After a rename, set
+  `INFRA_STACK` to the old stack's name wherever you deploy from.
+- Start a new agent from the template, not from a copy of a deployed agent: the copy deploys over the original.
 
 The LLM is the same in both: `.datarobot.yaml` reads `LLM_MODEL` and `LLM_WORKLOAD_ID` from `.env`,
 which `task deploy` loads.

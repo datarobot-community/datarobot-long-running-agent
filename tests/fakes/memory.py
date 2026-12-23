@@ -16,6 +16,9 @@ Fidelity rules that the tests depend on (see the SDK's ``_client.py`` and ``sess
   not: a POST with the same key after a delete creates a new session. Hence the default.
 * Session metadata is capped at 16384 bytes of (ASCII-escaped) JSON, answered with a 422,
   as measured by the same script.
+* An event body's fields next to ``content`` are capped at 65536 bytes of the same JSON, answered with a
+  422, as measured on 2026-12-22 with a batch POST of one event. Assumed: a PATCH has the same cap, and
+  one event over it refuses its whole batch.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from backend.platform.memory import endpoint_key
+from backend.platform.memory import MAX_EVENT_FIELDS_BYTES, endpoint_key
 
 BASE_PATH = "/api/v2/memory/"
 ENDPOINT = "http://fake/api/v2"
@@ -73,6 +76,14 @@ class _Session:
 def _metadata_too_big(metadata: dict[str, Any] | None) -> httpx.Response | None:
     if metadata is not None and len(json.dumps(metadata)) > MAX_METADATA:
         return httpx.Response(422, json={"detail": [{"msg": f"Value error, metadata exceeds {MAX_METADATA} bytes"}]})
+    return None
+
+
+def _extra_too_big(body: dict[str, Any] | None) -> httpx.Response | None:
+    if len(json.dumps({k: v for k, v in (body or {}).items() if k != "content"})) > MAX_EVENT_FIELDS_BYTES:
+        return httpx.Response(
+            422, json={"detail": f"extra fields exceed {MAX_EVENT_FIELDS_BYTES} bytes when serialized"}
+        )
     return None
 
 
@@ -279,6 +290,9 @@ class FakeMemoryService:
 
     def _events(self, session, method, rest, params, body) -> httpx.Response:
         live = [e for e in session.events if not e["deleted"]]
+        for item in body.get("events", [body]) if method in ("POST", "PATCH") else []:
+            if (too_big := _extra_too_big(item.get("body"))) is not None:
+                return too_big
         if not rest and method == "GET":
             if "lastN" in params:
                 return httpx.Response(200, json={"items": [_event_wire(e) for e in live[-int(params["lastN"]) :]]})

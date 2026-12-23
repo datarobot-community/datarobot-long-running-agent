@@ -32,8 +32,8 @@ Run from the repo root:
 - `task lint`: ruff check (with import sorting) and format check, and oxlint (`task format` sorts imports and fixes the formatting)
 - CI runs `task lint` (`.github/workflows/lint.yml`)
 - `task e2e`: end-to-end check against a running backend
-- `task deploy:plan`: what `dr workload up` would change
-- `task deploy`: `pulumi up` the deployed stack (use case, memory space), write its ids into `.datarobot.yaml`, then `dr workload up`. Pulumi owns what the agent depends on, `dr workload` owns the agent, the app creates nothing: `docs/concepts/resources.md`
+- `task deploy:plan`: what `dr workload up` would change (after the first `task deploy`)
+- `task deploy`: `pulumi up` the deployed stack (use case, memory space), then `dr workload up` with its ids. Pulumi owns what the agent depends on, `dr workload` owns the agent, the app creates nothing: `docs/concepts/resources.md`
 - `task teardown`: `dr workload delete --purge`, then `task infra:down:prod`. `infra:` tasks are Pulumi only
 - `task infra:down:dev`, `task infra:down:prod`, `task infra:down` (both): delete a stack's use case and memory spaces, with their data. `infra:up:dev`, `infra:up:prod` and `infra:up` create them
 

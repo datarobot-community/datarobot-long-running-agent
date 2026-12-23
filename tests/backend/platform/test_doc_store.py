@@ -144,6 +144,8 @@ async def test_call_costs(store, fake):
     assert await cost(store.put("ns", ALICE, "d", {"a": 1})) == 1
     assert await cost(store.get("ns", ALICE, "d")) == 1
     assert await cost(store.put("ns", ALICE, "d", {"a": 2})) == 3
+    assert await cost(store.put("ns", ALICE, "d", {"a": 3}, replace=False)) == 2
+    assert await store.get("ns", ALICE, "d") == {"a": 2}
     assert await cost(store.patch("ns", ALICE, "d", {"b": 1})) == 2
     assert await cost(store.patch("ns", ALICE, "missing", {"b": 1})) == 2
     assert await cost(store.patch("ns", ALICE, "absent", {"b": None})) == 1  # nothing to remove

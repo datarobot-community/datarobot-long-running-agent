@@ -76,6 +76,7 @@ def _typed(value: list[str]) -> tuple[str, bytes]:
 class RunScope:
     synced: set[str] = field(default_factory=set)  # threads read from the log during this run
     created: set[str] = field(default_factory=set)  # threads whose log this run created
+    stamp: Mapping[str, Any] = field(default_factory=dict)  # core.storage.stamp, on every checkpoint record of the run
 
 
 _run_scope: ContextVar[RunScope | None] = ContextVar("checkpoint_run_scope", default=None)
@@ -117,13 +118,13 @@ class MemoryCheckpointStore(InMemorySaver):
 
     @staticmethod
     @contextmanager
-    def run_scope() -> Generator[RunScope]:
+    def run_scope(stamp: Mapping[str, Any] | None = None) -> Generator[RunScope]:
         """Mark one agent run: reads sync each thread from the log once, not before every read.
 
         Only valid while nothing else writes the run's thread, which already holds for
         LangGraph threads (two concurrent runs on one thread would fork its history).
         """
-        scope = RunScope()
+        scope = RunScope(stamp=stamp or {})
         token = _run_scope.set(scope)
         try:
             yield scope
@@ -206,7 +207,8 @@ class MemoryCheckpointStore(InMemorySaver):
                     log.session, created = await create_or_adopt(CheckpointLog, space, log_key=self._log_key(thread_id))
                     if created and (scope := _run_scope.get()) is not None:
                         scope.created.add(thread_id)
-        for posted in await post_records(CheckpointRecord, log.session, records, lambda r: {"kind": r[0]}):
+        mark = scope.stamp if (scope := _run_scope.get()) is not None else {}
+        for posted in await post_records(CheckpointRecord, log.session, records, lambda r: {"kind": r[0], **mark}):
             self._advance(log, posted)
 
     @staticmethod

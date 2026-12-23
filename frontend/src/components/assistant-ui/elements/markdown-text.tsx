@@ -1,6 +1,7 @@
 "use client";
 
 import "@assistant-ui/react-markdown/styles/dot.css";
+import "katex/dist/katex.min.css";
 
 import {
   MarkdownTextPrimitive,
@@ -8,12 +9,28 @@ import {
   memoizeMarkdownComponents,
   useIsMarkdownCodeBlock,
 } from "@assistant-ui/react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { type FC, memo, useMemo, useRef } from "react";
 import type { TextMessagePartProps } from "@assistant-ui/react";
 
 import { cn } from "@/lib/utils";
 import { CodeBlock } from "@/components/ui/code-block";
+import { MermaidDiagram } from "@/components/assistant-ui/elements/mermaid-diagram";
+
+// Single `$` stays text, so "$450 and $120" is not typeset as math; math uses `$$...$$`.
+const remarkPlugins: MarkdownTextPrimitiveProps["remarkPlugins"] = [
+  remarkGfm,
+  [remarkMath, { singleDollarTextMath: false }],
+];
+const rehypePlugins = [rehypeKatex];
+const defaultComponentsByLanguage: MarkdownTextPrimitiveProps["componentsByLanguage"] = {
+  mermaid: {
+    CodeHeader: () => null,
+    SyntaxHighlighter: ({ code }) => <MermaidDiagram code={code} />,
+  },
+};
 
 type MarkdownTextProps = Partial<TextMessagePartProps> & {
   components?: Parameters<typeof memoizeMarkdownComponents>[0];
@@ -42,6 +59,10 @@ const MarkdownTextImpl: FC<MarkdownTextProps> = ({
 }) => {
   const stableComponents = useShallowStable(components);
   const stableComponentsByLanguage = useShallowStable(componentsByLanguage);
+  const languageComponents = useMemo(
+    () => ({ ...defaultComponentsByLanguage, ...stableComponentsByLanguage }),
+    [stableComponentsByLanguage],
+  );
   const markdownComponents = useMemo(() => {
     if (!stableComponents) return defaultComponents;
     return {
@@ -52,10 +73,11 @@ const MarkdownTextImpl: FC<MarkdownTextProps> = ({
 
   return (
     <MarkdownTextPrimitive
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
       className="aui-md"
       components={markdownComponents}
-      componentsByLanguage={stableComponentsByLanguage}
+      componentsByLanguage={languageComponents}
       defer
     />
   );

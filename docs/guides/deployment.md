@@ -25,8 +25,8 @@ the first deploy, it also holds the CLI-managed `workloadId`. `dr workload up` c
 manifest and the working tree with what is running. It rebuilds when code changed, and only rolls
 the workload when an env var, probe or sizing changed.
 
-Before your first deploy, rename `my-agent` in `.datarobot.yaml`: the workload name and the
-artifact name. Ids such as `useCaseId` and `MEMORY_SPACE_ID` stay `$NAME` references in the
+`dr start` asks for the agent's name and writes it as the workload and artifact name, in place of
+`my-agent`. Commit it. Ids such as `useCaseId` and `MEMORY_SPACE_ID` stay `$NAME` references in the
 file: `task deploy` sets them from the Pulumi stack, and `dr workload up` fills them in.
 
 ### Env vars
@@ -52,21 +52,20 @@ Env-var settings reach the workload through the manifest. `workflow.yaml` is in 
 
 ## Deploy
 
-Preview the change, then deploy:
-
 ```bash
-task deploy:plan        # dr workload up --dry-run --diff; creates and changes nothing
 task deploy             # pulumi up the deployed stack (checks the API contract first), then dr workload up
+task deploy:plan        # before a later deploy: dr workload up --dry-run --diff; creates and changes nothing
 dr workload status
 dr workload endpoint
 ```
 
-Both tasks load `.env` and set `DATAROBOT_CLI_FEATURE_WORKLOAD`. Pass `-- --yes` to `task deploy`
-(or set `DATAROBOT_CLI_NON_INTERACTIVE=true`) to skip the prompts.
+Both tasks run `dr dotenv update` (a fresh token from your `dr` login), load `.env` and set
+`DATAROBOT_CLI_FEATURE_WORKLOAD`. `task teardown` and the `infra:` tasks refresh the token too.
+Pass `-- --yes` to `task deploy` (or set `DATAROBOT_CLI_NON_INTERACTIVE=true`) to skip the prompts.
 
-`task deploy` first runs `pulumi up` on the deployed stack (`INFRA_STACK`, default `prod`),
-which creates the use case and the memory space on the first run, and writes their ids into
-`.datarobot.yaml`. `task deploy:plan` diffs the manifest as the last `task deploy` left it.
+`task deploy` first runs `pulumi up` on the deployed stack ([its name](../concepts/resources.md#one-stack-per-environment)),
+which creates the use case and the memory space on the first run. `task deploy:plan` needs that stack, so it works
+after the first `task deploy`.
 
 Then run the E2E tests through the edge:
 
@@ -137,8 +136,8 @@ Things to know before you switch:
   user".
 - **A new workload.** An existing workload can't change type, and an artifact keeps the type it was
   created with. To move a `service` deployment to `agent`, give the workload and artifact new names,
-  remove the `workloadId` line, deploy, and then delete the old workload. The memory space stays
-  the stack's, so threads and app data carry over.
+  remove the `workloadId` line, set `INFRA_STACK` in `.env` to the current stack's name, deploy, and then
+  delete the old workload. The memory space stays the stack's, so threads and app data carry over.
 - **No scale-to-zero.** Default scale-to-zero applies only to `service` workloads, so an `agent`
   workload runs all the time.
 - **The card's URL.** The registry stores the card the Workload API fetched in-cluster, without the

@@ -11,6 +11,7 @@ Start with the page for what you want to do. Each page stands alone.
 | Understand how a request flows and where state lives | [Architecture](concepts/architecture.md) |
 | Run agents for hours or days | [Long-running agents](concepts/long-running.md) |
 | Call other agents or MCP servers as the user (Okta XAA) | [Cross-application access](concepts/xaa.md) |
+| Know what keeps working while the DataRobot Hub is down | [Hub outage](concepts/hub-outage.md) |
 | Replace the Memory Service with my own storage | [Storage](concepts/storage.md) |
 | Know which DataRobot resources exist and who creates them | [Resources](concepts/resources.md) |
 
@@ -50,6 +51,7 @@ docs/
 - [Replay safety](concepts/replay-safety.md): tool calls that may run twice.
 - [Cross-application access](concepts/xaa.md): calling agents and MCP servers as the user (XAA).
 - [Workload identity](concepts/workload-identity.md): calling DataRobot as the workload, without an API key.
+- [Hub outage](concepts/hub-outage.md): what works and what waits while the Hub is down, in an Enclave.
 
 **Reference**
 

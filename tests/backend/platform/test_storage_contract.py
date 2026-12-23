@@ -102,6 +102,13 @@ async def test_ensure_thread_is_idempotent(storage):
     assert await threads.ensure_thread(ALICE, "t1") == first == {"thread_id": "t1", "title": "Custom"}
 
 
+async def test_ensure_thread_titles_a_thread_that_has_no_title(storage):
+    _, threads, _ = storage()
+    await threads.ensure_thread(ALICE, "t1")
+    assert await threads.ensure_thread(ALICE, "t1", "Custom") == {"thread_id": "t1", "title": "Custom"}
+    assert [t["title"] for t in await threads.list_threads(ALICE)] == ["Custom"]
+
+
 async def test_run_record_and_history(storage):
     _, threads, _ = storage()
     turn = [msg("m1", "user", "Hello"), msg("m2", "assistant", "Hi")]
